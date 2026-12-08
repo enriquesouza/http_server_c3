@@ -4,11 +4,13 @@ module foundation::http;
 import std::io;
 import std::atomic::types;
 import std::collections::list;
+import std::core::array;
 import std::core::mem;
 import std::core::string;
 import std::net;
 import std::net::os;
 import std::net::tcp;
+import std::math;
 import std::os::env;
 import std::thread;
 import std::time;
@@ -213,13 +215,10 @@ fn void append_the_method_token_to_the_allow(DString* allow_header, String metho
 fn void write_the_method_not_allowed_response(HttpResponse* response, RouteMatch* route_match) @private
 {
     write_the_status_line_to_the_response(response, 405);
-    foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+    if (array::contains(route_match.allowed_methods[:route_match.allowed_method_count], "QUERY"))
     {
-        if (method == "QUERY")
-        {
-            write_the_header_to_the_response(response, "allow", "GET, QUERY, OPTIONS");
-            return;
-        }
+        write_the_header_to_the_response(response, "allow", "GET, QUERY, OPTIONS");
+        return;
     }
     DString allow_header = dstring::temp();
     String[2] precedences = { "PUT", "DELETE" };
@@ -572,14 +571,7 @@ fn int read_the_server_worker_count(ServerConfiguration* configuration) @private
             }
         }
     }
-    if (configured_worker_count < WORKER_COUNT_MINIMUM)
-    {
-        configured_worker_count = WORKER_COUNT_MINIMUM;
-    }
-    if (configured_worker_count > SERVER_WORKER_THREAD_CEILING)
-    {
-        configured_worker_count = SERVER_WORKER_THREAD_CEILING;
-    }
+    configured_worker_count = math::clamp(configured_worker_count, WORKER_COUNT_MINIMUM, SERVER_WORKER_THREAD_CEILING);
     return configured_worker_count;
 }
 

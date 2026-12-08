@@ -2,6 +2,7 @@ module foundation::http;
 
 
 import std::atomic;
+import std::core::ascii;
 import std::core::dstring;
 import std::core::string;
 import std::crypto::entropy;
@@ -56,7 +57,7 @@ fn String create_the_request_id()
     if (!the_request_identity_boot_prefix_was_fetched)
     {
         char[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT] seed_bytes;
-        if (@ok(entropy::fill(&seed_bytes)))
+        if (try entropy::fill(&seed_bytes))
         {
             for (int byte_index = 0; byte_index <= MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT - 1; byte_index = byte_index + 1)
             {
@@ -87,7 +88,7 @@ fn String write_the_log_safe(String text, sz maximum_byte_count) @private
     foreach (text_byte : bounded)
     {
         char current_byte = (char)text_byte;
-        safe_builder.appendf("%c", current_byte < 0x20 || current_byte == 0x7f ? '_' : text_byte);
+        safe_builder.appendf("%c", current_byte.is_cntrl() ? '_' : text_byte);
     }
     return safe_builder.str_view();
 }
@@ -112,14 +113,7 @@ fn void write_the_access_log_line(String request_identity, Request* request, int
 
 fn bool check_if_the_text_is_one_of_thes(String text, String[] texts) @private
 {
-    foreach (candidate : texts)
-    {
-        if (text == candidate)
-        {
-            return true;
-        }
-    }
-    return false;
+    return array::contains(texts, text);
 }
 
 fn bool check_if_the_origin_is_allowed(String origin, String[] allowed_origins)

@@ -2,6 +2,7 @@ module foundation::http;
 
 
 import std::collections::object;
+import std::core::ascii;
 import std::core::string;
 import std::encoding::json;
 import std::math;
@@ -87,7 +88,7 @@ fn bool check_and_write_the_first_missing_body_field_rejection(
 		{
 			continue;
 		}
-		if (@ok(body_document.get(field)))
+		if (try body_document.get(field))
 		{
 			continue;
 		}
@@ -110,7 +111,7 @@ fn bool parse_the_signed_digits(
 	bool is_past_the_magnitude_ceiling = false;
 	foreach (digit_byte : digit_run)
 	{
-		if (digit_byte < '0' || digit_byte > '9')
+		if (!digit_byte.is_digit())
 		{
 			*out_parse_error = EXTRACTOR_PARSE_INVALID_TEXT;
 			return true;
@@ -271,7 +272,11 @@ fn Object*? parse_the_json_body_document(String body_text) @private
 		return JSON_BODY_REFUSED~;
 	}
 	json::max_depth = (int)(EXTRACTOR_JSON_MAXIMUM_NESTING_DEPTH + 1);
-	Object* parsed_document = json::parse(tmem, body_text, JsonFlavor.JSON) ?? JSON_BODY_REFUSED~!;
+	Object*? parsed_document = json::parse(tmem, body_text, JsonFlavor.JSON);
+	if (catch parsed_document)
+	{
+		return JSON_BODY_REFUSED~;
+	}
 	if (!parsed_document.is_map())
 	{
 		return JSON_BODY_REFUSED~;
@@ -290,9 +295,13 @@ fn Object*? read_the_body_document_or_write_the_rejection(
 		return JSON_BODY_REFUSED~;
 	}
 	Object*? body_document = parse_the_json_body_document((String)request.body_bytes);
-	if (!@ok(body_document) && response != null && write_the_body_parse_rejection != null)
+	if (catch body_document)
 	{
-		write_the_body_parse_rejection(response, EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT);
+		if (response != null && write_the_body_parse_rejection != null)
+		{
+			write_the_body_parse_rejection(response, EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT);
+		}
+		return JSON_BODY_REFUSED~;
 	}
 	return body_document;
 }

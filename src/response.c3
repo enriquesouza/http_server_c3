@@ -551,8 +551,7 @@ fn void write_the_internal_error_to_the_response(HttpResponse* response, String 
 		return;
 	}
 	io::eprintn(reason);
-	String* detail_slot = mem::talloc(String);
-	*detail_slot = reason;
+	String* detail_slot = @tclone(reason);
 	ErrorModel internal_error = build_the_error_value(ErrorKind.INTERNAL, RESPONSE_MESSAGE_INTERNAL_ERROR_TEXT, detail_slot);
 	write_error_to_the_response(response, &internal_error);
 }

@@ -4,6 +4,7 @@ module foundation::http;
 import std::atomic;
 import std::collections::list;
 import std::collections::map;
+import std::core::ascii;
 import std::core::dstring;
 import std::core::mem;
 import std::core::string;
@@ -71,7 +72,7 @@ fn bool parse_the_ipv4_text_into_the_key(String address, AddressKey* out_key) @p
             current_value = -1;
             continue;
         }
-        if (address_byte < '0' || address_byte > '9')
+        if (!address_byte.is_digit())
         {
             return false;
         }
@@ -182,9 +183,7 @@ fn bool parse_the_ipv6_text_into_the_key(String address, AddressKey* out_key) @p
         int group_value = 0;
         foreach (group_byte : group)
         {
-            int digit_value = group_byte >= '0' && group_byte <= '9' ? (int)(group_byte - '0') :
-                group_byte >= 'a' && group_byte <= 'f' ? (int)(group_byte - 'a') + 10 :
-                group_byte >= 'A' && group_byte <= 'F' ? (int)(group_byte - 'A') + 10 : -1;
+            int digit_value = group_byte.is_xdigit() ? (int)group_byte.from_hex() : -1;
             if (digit_value < 0)
             {
                 return false;
@@ -398,33 +397,19 @@ fn String compose_the_bucket_key(AddressKey* bucket_key) @private
 
 fn bool get_the_rightmost_public_address_from_the_forwardeds(String forwardeds, AddressKey* out_key) @private
 {
-    sz list_byte_count = forwardeds.len;
-    sz entry_end_index = list_byte_count;
-    while (entry_end_index > 0)
+    foreach_r (String entry : forwardeds.tsplit(","))
     {
-        sz entry_start_index = entry_end_index;
-        while (entry_start_index > 0 && forwardeds[entry_start_index - 1] != ',')
+        String trimmed_entry = entry.trim();
+        if (trimmed_entry.len == 0)
         {
-            entry_start_index = entry_start_index - 1;
+            continue;
         }
-        if (entry_end_index > entry_start_index)
+        AddressKey candidate_key = {};
+        if (parse_the_address(trimmed_entry, &candidate_key) && check_if_the_address_is_public_unicast(&candidate_key))
         {
-            String trimmed_entry = forwardeds[entry_start_index..entry_end_index - 1].trim();
-            if (trimmed_entry.len > 0)
-            {
-                AddressKey candidate_key = {};
-                if (parse_the_address(trimmed_entry, &candidate_key) && check_if_the_address_is_public_unicast(&candidate_key))
-                {
-                    copy_the_address_key(out_key, &candidate_key);
-                    return true;
-                }
-            }
+            copy_the_address_key(out_key, &candidate_key);
+            return true;
         }
-        if (entry_start_index > 0)
-        {
-            entry_start_index = entry_start_index - 1;
-        }
-        entry_end_index = entry_start_index;
     }
     return false;
 }
@@ -614,25 +599,28 @@ fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* cal
         evict_the_stale_buckets(permit_table, now_milliseconds);
     }
     PermitBucket*? bucket_option = permit_table.bucket_table.get_ref(bucket_key);
-    if (!@ok(bucket_option))
-    {
-        if (permit_table.bucket_table.len() >= RATE_LIMIT_MAXIMUM_BUCKET_COUNT)
-        {
-            *out_retry_after_seconds = RATE_LIMIT_WINDOW_SECONDS + 1;
-            return false;
-        }
-        PermitBucket fresh_bucket = { .started_milliseconds = now_milliseconds, .previous_count = 0, .current_count = 0 };
-        permit_table.bucket_table.set(bucket_key, fresh_bucket);
-        bucket_option = permit_table.bucket_table.get_ref(bucket_key);
-    }
     PermitBucket* permit_bucket;
     if (try bucket = bucket_option)
     {
         permit_bucket = bucket;
     }
+    else if (permit_table.bucket_table.len() >= RATE_LIMIT_MAXIMUM_BUCKET_COUNT)
+    {
+        *out_retry_after_seconds = RATE_LIMIT_WINDOW_SECONDS + 1;
+        return false;
+    }
     else
     {
-        return false;
+        PermitBucket fresh_bucket = { .started_milliseconds = now_milliseconds, .previous_count = 0, .current_count = 0 };
+        permit_table.bucket_table.set(bucket_key, fresh_bucket);
+        if (try inserted_bucket = permit_table.bucket_table.get_ref(bucket_key))
+        {
+            permit_bucket = inserted_bucket;
+        }
+        else
+        {
+            return false;
+        }
     }
     advance_the_bucket(permit_bucket, now_milliseconds);
     if (get_the_bucket_load(permit_bucket, now_milliseconds) >= (double)permit_table.permits_per_minute)
@@ -804,7 +792,11 @@ fn void ensure_the_login_throttle_mutex_is_ready() @private
     int expected_stage = 0;
     if (the_login_throttle_mutex_stage.compare_exchange(&expected_stage, 1))
     {
-        (void)the_login_throttle_mutex.init();
+        if (catch the_login_throttle_mutex.init())
+        {
+            the_login_throttle_mutex_stage.store(0);
+            return;
+        }
         the_login_throttle_mutex_stage.store(2);
         return;
     }

@@ -1,6 +1,7 @@
 module foundation::http;
 
 
+import std::core::ascii;
 import std::core::dstring;
 import std::core::mem;
 import std::core::string;
@@ -23,6 +24,8 @@ const sz STATIC_READ_BLOCK_BYTE_COUNT = 64 * 1024;
 const String STATIC_CACHE_CONTROL_IMMUTABLE_TEXT = "public, max-age=31536000, immutable";
 const String STATIC_CACHE_CONTROL_MISS_TEXT = "public, max-age=60";
 
+const AsciiCharset STATIC_OWS_SET = ascii::@create_set(" \t");
+
 const String STATIC_PHOTO_MISS_SUBJECT_TEXT = "photo";
 
 
@@ -44,10 +47,9 @@ struct StaticFileResponseSeam
 
 fn bool check_if_the_path_is_safe_to_serve(String relative_path) @private
 {
-    foreach (relative_path_byte : relative_path)
+    foreach (char current_byte : relative_path)
     {
-        char current_byte = (char)relative_path_byte;
-        if (current_byte < 0x20 || current_byte == 0x7f || current_byte == '%' || current_byte == '\\')
+        if (current_byte.is_cntrl() || current_byte == '%' || current_byte == '\\')
         {
             return false;
         }
@@ -114,29 +116,20 @@ fn String? build_the_photo_file_path(StaticFiles* static_files, Request* request
     {
         path_builder.appendf("/");
     }
-    sz segment_cursor_index = 0;
-    while (segment_cursor_index < relative_path.len)
+    sz written_segment_count = 0;
+    Splitter segment_splitter = relative_path.tokenize_all("/");
+    while (try String segment = segment_splitter.next())
     {
-        if (relative_path[segment_cursor_index] == '/')
+        if (segment.len == 0 || segment == "..")
         {
             return STATIC_PHOTO_PATH_REFUSED~;
         }
-        sz segment_byte_count = 0;
-        while (segment_cursor_index + segment_byte_count < relative_path.len && relative_path[segment_cursor_index + segment_byte_count] != '/')
-        {
-            segment_byte_count = segment_byte_count + 1;
-        }
-        if (segment_byte_count == 2 && relative_path[segment_cursor_index] == '.' && relative_path[segment_cursor_index + 1] == '.')
-        {
-            return STATIC_PHOTO_PATH_REFUSED~;
-        }
-        path_builder.appendf("%s", relative_path[segment_cursor_index..segment_cursor_index + segment_byte_count - 1]);
-        segment_cursor_index = segment_cursor_index + segment_byte_count;
-        if (segment_cursor_index < relative_path.len && relative_path[segment_cursor_index] == '/')
+        if (written_segment_count > 0)
         {
             path_builder.appendf("/");
-            segment_cursor_index = segment_cursor_index + 1;
         }
+        path_builder.appendf("%s", segment);
+        written_segment_count = written_segment_count + 1;
     }
     return path_builder.str_view();
 }
@@ -176,48 +169,16 @@ fn bool check_if_the_encoding_is_accepted(String accepted_encoding, String encod
     {
         return false;
     }
-    sz cursor_index = 0;
-    while (cursor_index < accepted_encoding.len)
+    foreach (String entry : accepted_encoding.tsplit(","))
     {
-        while (cursor_index < accepted_encoding.len && (accepted_encoding[cursor_index] == ' ' || accepted_encoding[cursor_index] == ','))
+        String[] entry_parts = entry.tsplit(";");
+        String candidate_encoding = entry_parts[0].trim_charset(STATIC_OWS_SET);
+        if (candidate_encoding.len != encoding_name.len || candidate_encoding.compare_to_ignore_case(encoding_name) != 0)
         {
-            cursor_index = cursor_index + 1;
+            continue;
         }
-        if (cursor_index >= accepted_encoding.len)
-        {
-            break;
-        }
-        sz token_byte_count = 0;
-        while (cursor_index + token_byte_count < accepted_encoding.len && accepted_encoding[cursor_index + token_byte_count] != ',' && accepted_encoding[cursor_index + token_byte_count] != ';')
-        {
-            token_byte_count = token_byte_count + 1;
-        }
-        sz trimmed_byte_count = token_byte_count;
-        while (trimmed_byte_count > 0 && (accepted_encoding[cursor_index + trimmed_byte_count - 1] == ' ' || accepted_encoding[cursor_index + trimmed_byte_count - 1] == '\t'))
-        {
-            trimmed_byte_count = trimmed_byte_count - 1;
-        }
-        if (trimmed_byte_count == encoding_name.len)
-        {
-            String candidate_encoding = accepted_encoding[cursor_index..cursor_index + trimmed_byte_count - 1];
-            if (candidate_encoding.compare_to_ignore_case(encoding_name) == 0)
-            {
-                sz weight_byte_index = cursor_index + token_byte_count;
-                while (weight_byte_index < accepted_encoding.len && accepted_encoding[weight_byte_index] == ' ')
-                {
-                    weight_byte_index = weight_byte_index + 1;
-                }
-                return !accepted_encoding[weight_byte_index..].starts_with(";q=0");
-            }
-        }
-        while (cursor_index < accepted_encoding.len && accepted_encoding[cursor_index] != ',')
-        {
-            cursor_index = cursor_index + 1;
-        }
-        if (cursor_index >= accepted_encoding.len)
-        {
-            break;
-        }
+        String weight_text = entry_parts[0].len < entry.len ? entry[entry_parts[0].len..] : "";
+        return !weight_text.starts_with(";q=0");
     }
     return false;
 }
@@ -236,7 +197,7 @@ fn File? open_the_best_variant(String original_path, String accepted_encoding, S
     if (check_if_the_encoding_is_accepted(accepted_encoding, "br"))
     {
         File? twin_file = open_the_guarded_photo_file(string::tformat("%s%s", original_path, ".br"));
-        if (@ok(twin_file))
+        if (try twin_file)
         {
             *out_encodings = "br";
             return twin_file;
@@ -245,7 +206,7 @@ fn File? open_the_best_variant(String original_path, String accepted_encoding, S
     if (check_if_the_encoding_is_accepted(accepted_encoding, "gzip"))
     {
         File? twin_file = open_the_guarded_photo_file(string::tformat("%s%s", original_path, ".gz"));
-        if (@ok(twin_file))
+        if (try twin_file)
         {
             *out_encodings = "gzip";
             return twin_file;

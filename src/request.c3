@@ -6,6 +6,7 @@ import std::core::string;
 import std::core::types;
 import std::core::mem;
 import std::collections::list;
+import std::math;
 import std::time::clock;
 import json_c3;
 
@@ -378,32 +379,21 @@ fn bool parse_the_request_line(Request* request, String request_line) @private
 
 fn int split_the_path_into_segments(String path, String[] segments) @private
 {
-	int segment_count = 0;
-	sz segment_cursor = 0;
-	while (segment_cursor < path.len && path[segment_cursor] == '/')
+	String trimmed_path = path.trim_left("/");
+	if (trimmed_path.len == 0)
 	{
-		segment_cursor = segment_cursor + 1;
+		return 0;
 	}
-	while (segment_cursor < path.len && segment_count < segments.len)
+	int segment_count = 0;
+	Splitter segment_splitter = trimmed_path.tokenize_all("/");
+	while (try String segment = segment_splitter.next())
 	{
-		sz segment_end_index = path.len;
-		if (try next_slash_index = path.index_of_char_from('/', segment_cursor))
+		if (segment_count >= segments.len)
 		{
-			segment_end_index = next_slash_index;
+			return segment_count;
 		}
-		segments[segment_count] = path[segment_cursor:segment_end_index - segment_cursor];
+		segments[segment_count] = segment;
 		segment_count = segment_count + 1;
-		if (segment_end_index == path.len)
-		{
-			return segment_count;
-		}
-		segment_cursor = segment_end_index + 1;
-		if (segment_cursor == path.len && segment_count < segments.len)
-		{
-			segments[segment_count] = path[segment_cursor:0];
-			segment_count = segment_count + 1;
-			return segment_count;
-		}
 	}
 	return segment_count;
 }
@@ -481,7 +471,7 @@ fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block,
 		{
 			return false;
 		}
-		if (head[line_start] == ' ' || head[line_start] == '\t')
+		if (head[line_start].is_blank())
 		{
 			return false;
 		}
@@ -687,7 +677,7 @@ fn long parse_the_content_length(String content_length_value) @private
 	}
 	foreach (content_length_byte : content_length_value)
 	{
-		if (content_length_byte < '0' || content_length_byte > '9')
+		if (!content_length_byte.is_digit())
 		{
 			return -1;
 		}
@@ -701,12 +691,12 @@ fn long parse_the_chunk_size(String chunk_size_line) @private
 	sz digit_index   = 0;
 	while (digit_index < chunk_size_line.len && chunk_size_line[digit_index] != ';')
 	{
-		long digit_value = get_the_hex_digit_value(chunk_size_line[digit_index]);
-		if (digit_value < 0 || parsed_size > THE_CHUNK_SIZE_SANITY_BOUND)
+		char chunk_digit_byte = chunk_size_line[digit_index];
+		if (!chunk_digit_byte.is_xdigit() || parsed_size > THE_CHUNK_SIZE_SANITY_BOUND)
 		{
 			return -1;
 		}
-		parsed_size = parsed_size * 16 + digit_value;
+		parsed_size = parsed_size * 16 + (long)chunk_digit_byte.from_hex();
 		digit_index = digit_index + 1;
 	}
 	return digit_index == 0 ? -1 : parsed_size;
@@ -767,9 +757,7 @@ fn void arm_the_body_phase(RequestReader* reader, sz announced_body_byte_count) 
 {
 	sz throughput_budget_milliseconds = (announced_body_byte_count / REQUEST_BODY_MINIMUM_THROUGHPUT_BYTES_PER_SECOND)
 		* 1000;
-	long budget_milliseconds         = (long)throughput_budget_milliseconds < REQUEST_HEADER_DEADLINE_MILLISECONDS ? REQUEST_HEADER_DEADLINE_MILLISECONDS
-		: ((long)throughput_budget_milliseconds > REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS ? REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS
-			: (long)throughput_budget_milliseconds);
+	long budget_milliseconds = math::clamp((long)throughput_budget_milliseconds, REQUEST_HEADER_DEADLINE_MILLISECONDS, REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS);
 	arm_the_read_phase(reader, budget_milliseconds);
 }
 
@@ -995,7 +983,7 @@ fn ulong? read_the_digits_from_the_span(String digit, ulong maximum_value) @priv
 	ulong accumulated = 0;
 	foreach (digit_byte : digit)
 	{
-		if (digit_byte < '0' || digit_byte > '9')
+		if (!digit_byte.is_digit())
 		{
 			return REQUEST_ABSENT~;
 		}
@@ -1022,29 +1010,17 @@ fn long? read_the_whole_number_from_the_text_span(String text) @private
 		return REQUEST_ABSENT~;
 	}
 	ulong maximum_value = is_negative ? 9223372036854775808UL : 9223372036854775807UL;
-	ulong accumulated = read_the_digits_from_the_span(text[first_digit_index..], maximum_value) ?? REQUEST_ABSENT~!;
+	ulong? digit_run_value = read_the_digits_from_the_span(text[first_digit_index..], maximum_value);
+	if (catch digit_run_value)
+	{
+		return REQUEST_ABSENT~;
+	}
+	ulong accumulated = digit_run_value;
 	if (is_negative)
 	{
 		return accumulated == 9223372036854775808UL ? THE_INT64_MINIMUM : -(long)accumulated;
 	}
 	return (long)accumulated;
-}
-
-fn long get_the_hex_digit_value(char digit_byte) @private
-{
-	if (digit_byte >= '0' && digit_byte <= '9')
-	{
-		return (long)(digit_byte - '0');
-	}
-	if (digit_byte >= 'a' && digit_byte <= 'f')
-	{
-		return (long)(digit_byte - 'a') + 10;
-	}
-	if (digit_byte >= 'A' && digit_byte <= 'F')
-	{
-		return (long)(digit_byte - 'A') + 10;
-	}
-	return -1;
 }
 
 
@@ -1066,13 +1042,9 @@ fn String decode_the_form_text_span(String span) @private
 			read_index++;
 			continue;
 		}
-		if (raw_byte == '%' && read_index + 2 < span.len && get_the_hex_digit_value(
-			span[read_index + 1]
-		) >= 0 && get_the_hex_digit_value(span[read_index + 2]) >= 0)
+		if (raw_byte == '%' && read_index + 2 < span.len && span[read_index + 1].is_xdigit() && span[read_index + 2].is_xdigit())
 		{
-			decoded_bytes[write_index++] = (char)(get_the_hex_digit_value(
-				span[read_index + 1]
-			) * 16 + get_the_hex_digit_value(span[read_index + 2]));
+			decoded_bytes[write_index++] = (char)((long)span[read_index + 1].from_hex() * 16 + (long)span[read_index + 2].from_hex());
 			read_index = read_index + 3;
 			continue;
 		}
@@ -1083,23 +1055,6 @@ fn String decode_the_form_text_span(String span) @private
 }
 
 
-fn int count_the_query_pair_count(String raw_query) @private
-{
-	if (raw_query.len == 0)
-	{
-		return 0;
-	}
-	int ampersand_count = 0;
-	foreach (raw_byte : raw_query)
-	{
-		if (raw_byte == '&')
-		{
-			ampersand_count = ampersand_count + 1;
-		}
-	}
-	return 1 + ampersand_count;
-}
-
 fn void fill_the_decoded_query_pair_list_once(Request* request) @private
 {
 	if (request.decoded_query_pairs_are_ready)
@@ -1107,38 +1062,31 @@ fn void fill_the_decoded_query_pair_list_once(Request* request) @private
 		return;
 	}
 	String raw_query = request.query_string;
-	int pair_count   = count_the_query_pair_count(raw_query);
-	if (pair_count == 0)
+	if (raw_query.len == 0)
 	{
 		request.decoded_query_pairs_are_ready = true;
 		return;
 	}
-	DecodedQueryPair* pair_block = (DecodedQueryPair*)mem::talloc_array(DecodedQueryPair, (sz)pair_count);
-	sz written_pair_count         = 0;
-	sz pair_cursor               = 0;
-	while (pair_cursor < raw_query.len)
+	DecodedQueryPair* pair_block = (DecodedQueryPair*)mem::talloc_array(DecodedQueryPair, raw_query.count("&") + 1);
+	sz written_pair_count = 0;
+	Splitter pair_splitter = raw_query.tokenize_all("&", true);
+	while (try String raw_pair = pair_splitter.next())
 	{
-		sz pair_end_index     = raw_query.index_of_char_from('&', pair_cursor) ?? raw_query.len;
-		bool carries_value   = false;
-		sz name_end_index     = pair_end_index;
-		if (try equals_index = raw_query.index_of_char_from('=', pair_cursor))
+		bool carries_value = false;
+		sz name_end_index  = raw_pair.len;
+		if (try equals_index = raw_pair.index_of_char('='))
 		{
-			if (equals_index < pair_end_index)
-			{
-				carries_value = true;
-				name_end_index = equals_index;
-			}
+			carries_value = true;
+			name_end_index = equals_index;
 		}
-		String decoded_name  = decode_the_form_text_span(raw_query[pair_cursor:name_end_index - pair_cursor]);
+		String decoded_name  = decode_the_form_text_span(raw_pair[:name_end_index]);
 		String decoded_value = "";
 		if (carries_value)
 		{
-			sz value_start_index = name_end_index + 1;
-			decoded_value = decode_the_form_text_span(raw_query[value_start_index:pair_end_index - value_start_index]);
+			decoded_value = decode_the_form_text_span(raw_pair[name_end_index + 1..]);
 		}
 		pair_block[written_pair_count] = { .name = decoded_name, .parameter_value = decoded_value };
 		written_pair_count = written_pair_count + 1;
-		pair_cursor = pair_end_index + 1;
 	}
 	request.decoded_query_pairs = pair_block[:written_pair_count];
 	request.decoded_query_pairs_are_ready = true;
@@ -1206,12 +1154,11 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 					$else
 						$if Value::kind == TypeKind.POINTER:
 							var $Inner = Value::inner;
-							if (try parsed_inner = convert_the_request_text{$Inner}(raw))
-							{
-								$Inner* slot = mem::talloc($Inner);
-								*slot = parsed_inner;
-								return slot;
-							}
+						if (try parsed_inner = convert_the_request_text{$Inner}(raw))
+						{
+							$Inner* slot = @tclone(parsed_inner);
+							return slot;
+						}
 							return REQUEST_ABSENT~;
 						$else
 							$error "unsupported query type";
@@ -1243,12 +1190,11 @@ macro Value path(Request* request, String name) <Value>
 			if (try raw = find_the_route_value(request, name))
 			{
 				var $Inner = Value::inner;
-				if (try parsed = convert_the_request_text{$Inner}(raw))
-				{
-					$Inner* slot = mem::talloc($Inner);
-					*slot = parsed;
-					return slot;
-				}
+			if (try parsed = convert_the_request_text{$Inner}(raw))
+			{
+				$Inner* slot = @tclone(parsed);
+				return slot;
+			}
 			}
 			return null;
 		$else

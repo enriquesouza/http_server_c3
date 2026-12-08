@@ -1,6 +1,7 @@
 module foundation::http;
 
 
+import std::core::array;
 import std::core::mem;
 
 const int ROUTER_MAXIMUM_ROUTE_COUNT     = 192;
@@ -96,17 +97,14 @@ fn bool check_if_the_segment_matches(
 		bool was_parsed     = read_the_number_segment(path_segment, &segment_number);
 		if (was_parsed)
 		{
-			long* path_number_slot = mem::talloc(long);
-			*path_number_slot = segment_number;
+			long* path_number_slot = @tclone(segment_number);
 			out_match.path_number = path_number_slot;
 		}
 		else if (out_match.path_number_parse_failure_segment == null)
 		{
-			int* parameter_index_slot = mem::talloc(int);
-			*parameter_index_slot = parameter_index;
+			int* parameter_index_slot = @tclone(parameter_index);
 			out_match.path_number_parse_failure_parameter_index = parameter_index_slot;
-			String* segment_slot = mem::talloc(String);
-			*segment_slot = path_segment;
+			String* segment_slot = @tclone(path_segment);
 			out_match.path_number_parse_failure_segment = segment_slot;
 		}
 		return true;
@@ -169,12 +167,9 @@ fn bool check_if_the_method_matches(RouteRow* route_row, Request* request) @priv
 
 fn void take_note_of_the_allowed_method(RouteMatch* out_match, String method) @private
 {
-	for (int method_index = 0; method_index < out_match.allowed_method_count; method_index = method_index + 1)
+	if (array::contains(out_match.allowed_methods[:out_match.allowed_method_count], method))
 	{
-		if (out_match.allowed_methods[method_index] == method)
-		{
-			return;
-		}
+		return;
 	}
 	if (out_match.allowed_method_count >= ROUTER_MAXIMUM_ALLOWED_METHODS)
 	{
