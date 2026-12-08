@@ -47,14 +47,9 @@ excuse
 
 
 const CInt SERVER_IPPROTO_TCP_LEVEL = 6;
-const CInt SERVER_SOL_SOCKET_LEVEL = env::DARWIN ??? 0xffff : 7;
 const CInt SERVER_TCP_NODELAY_OPTION = 1;
 const CInt SERVER_KEEP_ALIVE_IDLE_OPTION = env::DARWIN ??? 0x10 : 4;
 const CInt SERVER_KEEP_ALIVE_INTERVAL_OPTION = env::DARWIN ??? 0x101 : 5;
-const CInt SERVER_SO_KEEPALIVE_OPTION = env::DARWIN ??? 0x0008 : 1;
-const CInt SERVER_SO_RCVTIMEO_OPTION = env::DARWIN ??? 0x1006 : 20;
-const CInt SERVER_SO_SNDTIMEO_OPTION = env::DARWIN ??? 0x1005 : 21;
-const CInt SERVER_SO_NOSIGPIPE_OPTION = env::DARWIN ??? 0x1022 : 0;
 
 struct ServerTimeval
 {
@@ -421,16 +416,7 @@ fn void take_note_of_the_active_socket(Server* server, NativeSocket socket_descr
 fn void forget_the_active_socket(Server* server, NativeSocket socket_descriptor) @private
 {
     server.active_sockets_mutex.lock();
-    NativeSocket[] active_sockets = server.active_sockets.array_view();
-    foreach (int connection_index, NativeSocket active_descriptor : active_sockets)
-    {
-        if (active_descriptor == socket_descriptor)
-        {
-            active_sockets[connection_index] = active_sockets[active_sockets.len - 1];
-            (void)server.active_sockets.pop();
-            break;
-        }
-    }
+    (void)server.active_sockets.remove_first_item(socket_descriptor, unordered: true);
     server.active_sockets_mutex.unlock();
 }
 
@@ -484,15 +470,20 @@ fn void set_the_accepted_socket_options(TcpSocket* socket) @private
     CInt enable = 1;
     CInt keep_alive_idle_seconds = SERVER_KEEP_ALIVE_IDLE_SECONDS;
     CInt keep_alive_interval_seconds = SERVER_KEEP_ALIVE_INTERVAL_SECONDS;
+    CInt sol_socket_level = (CInt)net::os::SOL_SOCKET;
+    CInt so_keep_alive_option = (CInt)net::os::SO_KEEPALIVE;
+    CInt so_receive_timeout_option = (CInt)net::os::SO_RCVTIMEO;
+    CInt so_send_timeout_option = (CInt)net::os::SO_SNDTIMEO;
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_TCP_NODELAY_OPTION, &enable, (Socklen_t)CInt::size);
-    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_KEEPALIVE_OPTION, &enable, (Socklen_t)CInt::size);
+    os::setsockopt(socket.sock, sol_socket_level, so_keep_alive_option, &enable, (Socklen_t)CInt::size);
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_IDLE_OPTION, &keep_alive_idle_seconds, (Socklen_t)CInt::size);
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_INTERVAL_OPTION, &keep_alive_interval_seconds, (Socklen_t)CInt::size);
     ServerTimeval header_phase_timeout_value = { .seconds = SERVER_HEADER_PHASE_TIMEOUT_SECONDS, .microseconds = 0 };
-    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_RCVTIMEO_OPTION, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
-    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_SNDTIMEO_OPTION, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
+    os::setsockopt(socket.sock, sol_socket_level, so_receive_timeout_option, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
+    os::setsockopt(socket.sock, sol_socket_level, so_send_timeout_option, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
     $if env::DARWIN:
-        os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_NOSIGPIPE_OPTION, &enable, (Socklen_t)CInt::size);
+        CInt no_signal_pipe_option = (CInt)net::os::SO_NOSIGPIPE;
+        os::setsockopt(socket.sock, sol_socket_level, no_signal_pipe_option, &enable, (Socklen_t)CInt::size);
     $endif
 }
 
@@ -610,7 +601,7 @@ fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState
     server.router = router;
     server.stop_is_requested.store(false);
     server.open_request_count.store(0);
-    server.active_sockets.tinit();
+    server.active_sockets.init(mem);
     if (catch server.active_sockets_mutex.init())
     {
         (void)server.listen_socket.close();
@@ -658,12 +649,11 @@ fn void stop_the_server(Server* server)
             io::eprintn("drain deadline reached — closing with requests still in flight");
             break;
         }
-        libc::TimeSpec poll_pause_value = { .s = 0, .ns = SERVER_DRAIN_POLL_MILLISECONDS * 1000 * 1000 };
-        libc::nanosleep(&poll_pause_value, null);
+        (void)thread::sleep_ms(SERVER_DRAIN_POLL_MILLISECONDS);
     }
     server.active_sockets_mutex.lock();
     List{NativeSocket} closing_sockets = server.active_sockets;
-    server.active_sockets.tinit();
+    server.active_sockets.init(mem);
     server.active_sockets_mutex.unlock();
     foreach (NativeSocket closing_descriptor : closing_sockets.array_view())
     {
@@ -684,7 +674,6 @@ fn void wait_for_the_termination_signal()
     libc::signal(libc::SIGINT, &take_the_termination_signal);
     while (!the_termination_signal_arrived.load())
     {
-        libc::TimeSpec wait_pause_value = { .s = 0, .ns = SERVER_DRAIN_POLL_MILLISECONDS * 1000 * 1000 };
-        libc::nanosleep(&wait_pause_value, null);
+        (void)thread::sleep_ms(SERVER_DRAIN_POLL_MILLISECONDS);
     }
 }

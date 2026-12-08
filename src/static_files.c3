@@ -177,8 +177,20 @@ fn bool check_if_the_encoding_is_accepted(String accepted_encoding, String encod
         {
             continue;
         }
-        String weight_text = entry_parts[0].len < entry.len ? entry[entry_parts[0].len..] : "";
-        return !weight_text.starts_with(";q=0");
+        foreach (String parameter_part : entry_parts[1..])
+        {
+            String parameter = parameter_part.trim_charset(STATIC_OWS_SET);
+            if (!parameter.starts_with("q="))
+            {
+                continue;
+            }
+            if (try double q_value = parameter[2..].to_double())
+            {
+                return q_value > 0.0;
+            }
+            return false;
+        }
+        return true;
     }
     return false;
 }

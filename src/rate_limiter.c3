@@ -372,27 +372,42 @@ fn bool check_if_the_address_is_public_unicast(AddressKey* address_key) @private
     return check_if_the_ipv6_is_public_unicast(address_key.address_bytes[..]);
 }
 
-fn void build_the_bucket_key(AddressKey* caller_key, AddressKey* out_bucket_key) @private
+fn bool AddressKey.eq(&self, AddressKey other) @operator(==)
 {
-    copy_the_address_key(out_bucket_key, caller_key);
-    if (out_bucket_key.address_byte_count == RATE_LIMIT_IPV6_BYTE_COUNT)
+    if (self.address_byte_count != other.address_byte_count)
     {
-        for (int byte_index = 8; byte_index <= 15; byte_index = byte_index + 1)
+        return false;
+    }
+    for (int byte_index = 0; byte_index < self.address_byte_count; byte_index = byte_index + 1)
+    {
+        if (self.address_bytes[byte_index] != other.address_bytes[byte_index])
         {
-            out_bucket_key.address_bytes[byte_index] = 0;
+            return false;
         }
     }
+    return true;
 }
 
-fn String compose_the_bucket_key(AddressKey* bucket_key) @private
+fn uint AddressKey.hash(&self)
 {
-    DString key_builder = dstring::temp();
-    key_builder.appendf("%d", bucket_key.address_byte_count);
-    foreach (byte_index, key_byte : bucket_key.address_bytes[:(sz)bucket_key.address_byte_count])
-    {
-        key_builder.appendf(byte_index == 0 ? ":%d" : ".%d", (int)key_byte);
-    }
-    return key_builder.str_view();
+	uint hash_value = 2166136261u;
+	for (int byte_index = 0; byte_index < self.address_byte_count; byte_index = byte_index + 1)
+	{
+		hash_value = (hash_value ^ (uint)(char)self.address_bytes[byte_index]) * 16777619u;
+	}
+	return hash_value;
+}
+
+fn void build_the_bucket_key(AddressKey* caller_key, AddressKey* out_bucket_key) @private
+{
+	copy_the_address_key(out_bucket_key, caller_key);
+	if (out_bucket_key.address_byte_count == RATE_LIMIT_IPV6_BYTE_COUNT)
+	{
+		for (int byte_index = 8; byte_index <= 15; byte_index = byte_index + 1)
+		{
+			out_bucket_key.address_bytes[byte_index] = 0;
+		}
+	}
 }
 
 fn bool get_the_rightmost_public_address_from_the_forwardeds(String forwardeds, AddressKey* out_key) @private
@@ -515,7 +530,7 @@ struct PermitTable
     int permits_per_minute;
     bool trust_proxy;
     Mutex table_mutex;
-    map::HashMap{String, PermitBucket} bucket_table;
+    map::HashMap{AddressKey, PermitBucket} bucket_table;
 }
 
 fn PermitTable* get_the_permit_table(RateLimiter* rate_limiter) @private
@@ -570,7 +585,7 @@ fn long count_the_retry_after_seconds(PermitBucket* permit_bucket, long now_mill
 
 fn void evict_the_stale_buckets(PermitTable* permit_table, long now_milliseconds) @private
 {
-    List{String} stale_keys;
+    List{AddressKey} stale_keys;
     stale_keys.init(tmem);
     defer stale_keys.free();
     foreach (it : permit_table.bucket_table.iter())
@@ -580,7 +595,7 @@ fn void evict_the_stale_buckets(PermitTable* permit_table, long now_milliseconds
             stale_keys.push(it.key);
         }
     }
-    foreach (String stale_key : stale_keys)
+    foreach (AddressKey stale_key : stale_keys)
     {
         permit_table.bucket_table.remove(stale_key);
     }
@@ -590,7 +605,6 @@ fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* cal
 {
     AddressKey bucket_key_storage = {};
     build_the_bucket_key(caller_key, &bucket_key_storage);
-    String bucket_key = compose_the_bucket_key(&bucket_key_storage);
     long now_milliseconds = get_the_monotonic_milliseconds();
     permit_table.table_mutex.lock();
     defer permit_table.table_mutex.unlock();
@@ -598,7 +612,7 @@ fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* cal
     {
         evict_the_stale_buckets(permit_table, now_milliseconds);
     }
-    PermitBucket*? bucket_option = permit_table.bucket_table.get_ref(bucket_key);
+    PermitBucket*? bucket_option = permit_table.bucket_table.get_ref(bucket_key_storage);
     PermitBucket* permit_bucket;
     if (try bucket = bucket_option)
     {
@@ -612,8 +626,8 @@ fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* cal
     else
     {
         PermitBucket fresh_bucket = { .started_milliseconds = now_milliseconds, .previous_count = 0, .current_count = 0 };
-        permit_table.bucket_table.set(bucket_key, fresh_bucket);
-        if (try inserted_bucket = permit_table.bucket_table.get_ref(bucket_key))
+        permit_table.bucket_table.set(bucket_key_storage, fresh_bucket);
+        if (try inserted_bucket = permit_table.bucket_table.get_ref(bucket_key_storage))
         {
             permit_bucket = inserted_bucket;
         }
@@ -802,6 +816,7 @@ fn void ensure_the_login_throttle_mutex_is_ready() @private
     }
     while (the_login_throttle_mutex_stage.load() != 2)
     {
+        thread::yield();
     }
 }
 

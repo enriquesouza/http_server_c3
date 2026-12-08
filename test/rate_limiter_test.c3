@@ -271,14 +271,14 @@ fn void parsesTheAddressTexts() @test
 
 		AddressKey bucket_key = {};
 		parse_the_address("8.8.8.8", &bucket_key);
-		assert(compose_the_bucket_key(&bucket_key) == "4:8.8.8.8", "the IPv4 key text");
-		parse_the_address("::ffff:8.8.8.8", &bucket_key);
-		assert(compose_the_bucket_key(&bucket_key) == "4:8.8.8.8", "the mapped fold shares the IPv4 bucket");
+		AddressKey mapped_bucket_key = {};
+		parse_the_address("::ffff:8.8.8.8", &mapped_bucket_key);
+		assert(bucket_key == mapped_bucket_key, "the mapped fold shares the IPv4 bucket");
 		parse_the_address("2001:db8::1", &bucket_key);
-		String bucket_key_text = compose_the_bucket_key(&bucket_key);
-		assert(bucket_key_text.starts_with("16:"), "the IPv6 key text carries the length prefix");
+		assert(bucket_key.address_byte_count == 16, "the IPv6 key keeps the sixteen bytes");
 		assert(!parse_the_address("nowhere", &bucket_key), "the unparseable peer refuses");
 		bucket_key.address_byte_count = 0;
-		assert(compose_the_bucket_key(&bucket_key) == "0", "the empty key text");
+		AddressKey empty_bucket_key = {};
+		assert(bucket_key == empty_bucket_key, "the empty key equals the zero key");
 	};
 }

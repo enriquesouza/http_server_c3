@@ -36,7 +36,7 @@ const sz MIDDLEWARE_REQUEST_NUMBER_BYTE_COUNT = 16;
 const sz MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT = 8;
 
 char[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT] the_request_identity_boot_prefix_bytes;
-bool the_request_identity_boot_prefix_was_fetched = false;
+Atomic{bool} the_request_identity_boot_prefix_was_fetched = { .data = false };
 Atomic{ulong} the_request_identity_sequence = { .data = 0 };
 
 fn bool check_if_the_request_is_a_preflight(Request* request)
@@ -54,7 +54,8 @@ fn bool check_if_the_request_is_a_preflight(Request* request)
 
 fn String create_the_request_id()
 {
-    if (!the_request_identity_boot_prefix_was_fetched)
+    bool boot_prefix_witness = false;
+    if (the_request_identity_boot_prefix_was_fetched.compare_exchange(&boot_prefix_witness, true))
     {
         char[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT] seed_bytes;
         if (try entropy::fill(&seed_bytes))
@@ -64,7 +65,10 @@ fn String create_the_request_id()
                 the_request_identity_boot_prefix_bytes[byte_index] = (char)seed_bytes[byte_index];
             }
         }
-        the_request_identity_boot_prefix_was_fetched = true;
+        else
+        {
+            the_request_identity_boot_prefix_was_fetched.store(false);
+        }
     }
     ulong request_sequence = the_request_identity_sequence.add(1) + 1;
 
