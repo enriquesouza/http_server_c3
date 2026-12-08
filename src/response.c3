@@ -423,6 +423,16 @@ fn String to_json(Value* value)<Value>
 	return json_c3::to_json{Value}(value);
 }
 
+fn Value? from_json(String json_text)<Value>
+{
+	return json_c3::from_json{Value}(json_text);
+}
+
+fn String? without_json_keys(String json_text, String[] removed_key_texts)
+{
+	return json_c3::without_keys_in_json(json_text, removed_key_texts);
+}
+
 fn void write_the_plain_json_to_the_response(HttpResponse* response, int status, String json_body)
 {
 	write_the_typed_json_body_to_the_response(response, status, json_body, RESPONSE_CONTENT_TYPE_PLAIN_JSON_TEXT);
