@@ -1,0 +1,22 @@
+{
+  "langrev": "1",
+  "warnings": [ "no-unused" ],
+  "dependency-search-paths": [ "lib" ],
+  "dependencies": [ "json_c3", "moka_c3", "sql_c3", "pq", "sqlite3" ],
+  "linked-libraries": [ "pq", "sqlite3" ],
+  "linker-search-paths": [
+    "/opt/homebrew/opt/libpq/lib",
+    "/opt/homebrew/opt/sqlite/lib"
+  ],
+  "authors": [ "Enrique Souza" ],
+  "version": "0.1.0",
+  "sources": [ "src/**" ],
+  "test-sources": [ "test/**" ],
+  "output": "build",
+  "targets": {
+    "http_server_c3": { "type": "source-lib" },
+    "http_server_c3_static": { "type": "static-lib" }
+  },
+  "cpu": "generic",
+  "opt": "O0"
+}

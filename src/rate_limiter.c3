@@ -1,0 +1,1026 @@
+module foundation::http;
+
+
+import std::atomic;
+import std::collections::list;
+import std::collections::map;
+import std::core::dstring;
+import std::core::mem;
+import std::core::string;
+import std::io;
+import std::math;
+import std::os::env;
+import std::thread;
+
+
+const int RATE_LIMIT_STATUS_TOO_MANY_REQUESTS = 429;
+
+const long RATE_LIMIT_WINDOW_SECONDS = 60;
+const long RATE_LIMIT_WINDOW_MILLISECONDS = RATE_LIMIT_WINDOW_SECONDS * 1000;
+
+const sz RATE_LIMIT_MAXIMUM_BUCKET_COUNT = 100000;
+
+const long LOGIN_THROTTLE_WINDOW_MILLISECONDS = 15 * 60 * 1000;
+const uint LOGIN_THROTTLE_FAILURE_LIMIT = 5;
+const sz LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS = 100000;
+
+const String RATE_LIMIT_FROZEN_REFUSAL_MESSAGE_TEXT = "Too many requests. Please wait a moment and try again.";
+
+const String RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME = "ALUGUE_TRUSTED_PROXIES";
+const int RATE_LIMIT_MAXIMUM_TRUSTED_PROXY_COUNT = 64;
+
+const String RATE_LIMIT_TRUSTED_PROXY_WARNING_TEXT = "ALUGUE_TRUST_PROXY is on but ALUGUE_TRUSTED_PROXIES is empty, so the cf-connecting-ip and x-forwarded-for headers are honored from ANY peer: a caller that reaches this port directly can name itself a fresh bucket every request. Set ALUGUE_TRUSTED_PROXIES to the edge addresses (comma-separated IPs or CIDR blocks) to honor the edge headers only from the proxy";
+const String RATE_LIMIT_TRUSTED_PROXY_ENTRY_WARNING_TEXT = "ALUGUE_TRUSTED_PROXIES holds an entry that is not an address or CIDR block; the entry was ignored";
+
+
+alias RateLimitRefusalFn = fn void(HttpResponse* response, String frozen_message, long retry_after_seconds);
+
+
+struct AddressKey
+{
+    char[16] address_bytes;
+    int address_byte_count;
+}
+
+fn void copy_the_address_key(AddressKey* out_key, AddressKey* source_key) @private
+{
+    out_key.address_bytes = source_key.address_bytes;
+    out_key.address_byte_count = source_key.address_byte_count;
+}
+
+const char[12] THE_IPV4_MAPPED_PREFIX_BYTES = { 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff };
+
+const int RATE_LIMIT_IPV6_BYTE_COUNT = 16;
+const int RATE_LIMIT_IPV4_BYTE_COUNT = 4;
+
+fn bool parse_the_ipv4_text_into_the_key(String address, AddressKey* out_key) @private
+{
+    int[4] component_values = { 0, 0, 0, 0 };
+    int component_count = 0;
+    int current_value = -1;
+    foreach (address_byte : address)
+    {
+        if (address_byte == '.')
+        {
+            if (current_value < 0 || component_count >= 4)
+            {
+                return false;
+            }
+            component_values[component_count] = current_value;
+            component_count = component_count + 1;
+            current_value = -1;
+            continue;
+        }
+        if (address_byte < '0' || address_byte > '9')
+        {
+            return false;
+        }
+        if (current_value == 0)
+        {
+            return false;
+        }
+        current_value = current_value < 0 ? (int)(address_byte - '0') : current_value * 10 + (int)(address_byte - '0');
+        if (current_value > 255)
+        {
+            return false;
+        }
+    }
+    if (current_value < 0 || component_count != 3)
+    {
+        return false;
+    }
+    component_values[component_count] = current_value;
+    out_key.address_bytes[0] = (char)component_values[0];
+    out_key.address_bytes[1] = (char)component_values[1];
+    out_key.address_bytes[2] = (char)component_values[2];
+    out_key.address_bytes[3] = (char)component_values[3];
+    out_key.address_byte_count = RATE_LIMIT_IPV4_BYTE_COUNT;
+    return true;
+}
+
+fn bool parse_the_ipv6_text_into_the_key(String address, AddressKey* out_key) @private
+{
+    int[8] head_values = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    int[8] tail_values = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    int head_group_count = 0;
+    int tail_group_count = 0;
+    int compression_index = -1;
+    sz cursor_index = 0;
+    sz address_byte_count = address.len;
+    if (address_byte_count == 0)
+    {
+        return false;
+    }
+    if (address[0] == ':')
+    {
+        if (address_byte_count < 2 || address[1] != ':')
+        {
+            return false;
+        }
+        compression_index = 0;
+        cursor_index = 2;
+        if (cursor_index == address_byte_count)
+        {
+            out_key.address_byte_count = RATE_LIMIT_IPV6_BYTE_COUNT;
+            return true;
+        }
+    }
+    while (true)
+    {
+        if (cursor_index == address_byte_count)
+        {
+            break;
+        }
+        if (address[cursor_index] == ':')
+        {
+            if (compression_index >= 0)
+            {
+                return false;
+            }
+            compression_index = head_group_count;
+            cursor_index = cursor_index + 1;
+            if (cursor_index == address_byte_count)
+            {
+                break;
+            }
+            continue;
+        }
+        bool carries_dot = false;
+        sz group_end_index = cursor_index;
+        while (group_end_index < address_byte_count && address[group_end_index] != ':' && address[group_end_index] != '.')
+        {
+            group_end_index = group_end_index + 1;
+        }
+        if (group_end_index < address_byte_count && address[group_end_index] == '.')
+        {
+            carries_dot = true;
+            group_end_index = address_byte_count;
+        }
+        String group = address[cursor_index..group_end_index - 1];
+        if (carries_dot)
+        {
+            AddressKey tail_key = {};
+            if (!parse_the_ipv4_text_into_the_key(group, &tail_key))
+            {
+                return false;
+            }
+            int explicit_group_count = head_group_count + tail_group_count;
+            int maximum_explicit_group_count = compression_index >= 0 ? 5 : 6;
+            if (explicit_group_count > maximum_explicit_group_count)
+            {
+                return false;
+            }
+            tail_values[tail_group_count] = ((int)tail_key.address_bytes[0] << 8) | (int)tail_key.address_bytes[1];
+            tail_values[tail_group_count + 1] = ((int)tail_key.address_bytes[2] << 8) | (int)tail_key.address_bytes[3];
+            tail_group_count = tail_group_count + 2;
+            break;
+        }
+        if (group.len == 0 || group.len > 4)
+        {
+            return false;
+        }
+        int group_value = 0;
+        foreach (group_byte : group)
+        {
+            int digit_value = group_byte >= '0' && group_byte <= '9' ? (int)(group_byte - '0') :
+                group_byte >= 'a' && group_byte <= 'f' ? (int)(group_byte - 'a') + 10 :
+                group_byte >= 'A' && group_byte <= 'F' ? (int)(group_byte - 'A') + 10 : -1;
+            if (digit_value < 0)
+            {
+                return false;
+            }
+            group_value = group_value * 16 + digit_value;
+        }
+        if (compression_index >= 0)
+        {
+            if (tail_group_count >= 8)
+            {
+                return false;
+            }
+            tail_values[tail_group_count] = group_value;
+            tail_group_count = tail_group_count + 1;
+        }
+        else
+        {
+            if (head_group_count >= 8)
+            {
+                return false;
+            }
+            head_values[head_group_count] = group_value;
+            head_group_count = head_group_count + 1;
+        }
+        cursor_index = group_end_index;
+        if (cursor_index < address_byte_count)
+        {
+            cursor_index = cursor_index + 1;
+            if (cursor_index == address_byte_count)
+            {
+                return false;
+            }
+        }
+    }
+    int explicit_group_count = head_group_count + tail_group_count;
+    if (compression_index >= 0)
+    {
+        if (explicit_group_count > 7)
+        {
+            return false;
+        }
+    }
+    else
+    {
+        if (explicit_group_count != 8)
+        {
+            return false;
+        }
+    }
+    int minimum_tail_index = 8 - tail_group_count;
+    if (head_group_count > 0)
+    {
+        for (int group_index = 0; group_index <= head_group_count - 1; group_index = group_index + 1)
+        {
+            out_key.address_bytes[group_index * 2] = (char)((head_values[group_index] >> 8) & 0xff);
+            out_key.address_bytes[group_index * 2 + 1] = (char)(head_values[group_index] & 0xff);
+        }
+    }
+    if (tail_group_count > 0)
+    {
+        for (int group_index = 0; group_index <= tail_group_count - 1; group_index = group_index + 1)
+        {
+            int slot_index = minimum_tail_index + group_index;
+            out_key.address_bytes[slot_index * 2] = (char)((tail_values[group_index] >> 8) & 0xff);
+            out_key.address_bytes[slot_index * 2 + 1] = (char)(tail_values[group_index] & 0xff);
+        }
+    }
+    for (int fill_index = head_group_count; fill_index <= minimum_tail_index - 1; fill_index = fill_index + 1)
+    {
+        out_key.address_bytes[fill_index * 2] = 0;
+        out_key.address_bytes[fill_index * 2 + 1] = 0;
+    }
+    out_key.address_byte_count = RATE_LIMIT_IPV6_BYTE_COUNT;
+    return true;
+}
+
+fn bool parse_the_address(String address, AddressKey* out_key) @private
+{
+    String trimmed_address = address.trim_left(" \t");
+    if (trimmed_address.len == 0)
+    {
+        return false;
+    }
+    if (parse_the_ipv4_text_into_the_key(trimmed_address, out_key))
+    {
+        return true;
+    }
+    if (!parse_the_ipv6_text_into_the_key(trimmed_address, out_key))
+    {
+        return false;
+    }
+    if (out_key.address_bytes[:12] == THE_IPV4_MAPPED_PREFIX_BYTES[..])
+    {
+        for (int byte_index = 0; byte_index <= 3; byte_index = byte_index + 1)
+        {
+            out_key.address_bytes[byte_index] = out_key.address_bytes[12 + byte_index];
+        }
+        out_key.address_byte_count = RATE_LIMIT_IPV4_BYTE_COUNT;
+    }
+    return true;
+}
+
+fn bool check_if_the_ipv4_is_public_unicast(char[] address_bytes) @private
+{
+    int head_byte = (int)address_bytes[0];
+    if (head_byte == 0 || head_byte >= 240)
+    {
+        return false;
+    }
+    if (head_byte == 127)
+    {
+        return false;
+    }
+    if (head_byte == 10)
+    {
+        return false;
+    }
+    if (head_byte == 172 && ((int)address_bytes[1] & 0xf0) == 16)
+    {
+        return false;
+    }
+    if (head_byte == 192 && (int)address_bytes[1] == 168)
+    {
+        return false;
+    }
+    if (head_byte == 169 && (int)address_bytes[1] == 254)
+    {
+        return false;
+    }
+    if (head_byte >= 224)
+    {
+        return false;
+    }
+    if (head_byte == 192 && (int)address_bytes[1] == 0 && (int)address_bytes[2] == 2)
+    {
+        return false;
+    }
+    if (head_byte == 198 && (int)address_bytes[1] == 51 && (int)address_bytes[2] == 100)
+    {
+        return false;
+    }
+    if (head_byte == 203 && (int)address_bytes[1] == 0 && (int)address_bytes[2] == 113)
+    {
+        return false;
+    }
+    return true;
+}
+
+fn bool check_if_the_ipv6_is_public_unicast(char[] address_bytes) @private
+{
+    ushort[8] segment_values;
+    for (int segment_index = 0; segment_index <= 7; segment_index = segment_index + 1)
+    {
+        segment_values[segment_index] = (ushort)(((int)address_bytes[segment_index * 2] << 8) | (int)address_bytes[segment_index * 2 + 1]);
+    }
+    int head_segment = (int)segment_values[0];
+    if (head_segment == 0)
+    {
+        return false;
+    }
+    if ((head_segment & 0xff00) == 0xff00)
+    {
+        return false;
+    }
+    if ((head_segment & 0xffc0) == 0xfe80)
+    {
+        return false;
+    }
+    if ((head_segment & 0xfe00) == 0xfc00)
+    {
+        return false;
+    }
+    if (head_segment == 0x2001 && (int)segment_values[1] == 0x0db8)
+    {
+        return false;
+    }
+    return true;
+}
+
+fn bool check_if_the_address_is_public_unicast(AddressKey* address_key) @private
+{
+    if (address_key.address_byte_count == RATE_LIMIT_IPV4_BYTE_COUNT)
+    {
+        return check_if_the_ipv4_is_public_unicast(address_key.address_bytes[..]);
+    }
+    return check_if_the_ipv6_is_public_unicast(address_key.address_bytes[..]);
+}
+
+fn void build_the_bucket_key(AddressKey* caller_key, AddressKey* out_bucket_key) @private
+{
+    copy_the_address_key(out_bucket_key, caller_key);
+    if (out_bucket_key.address_byte_count == RATE_LIMIT_IPV6_BYTE_COUNT)
+    {
+        for (int byte_index = 8; byte_index <= 15; byte_index = byte_index + 1)
+        {
+            out_bucket_key.address_bytes[byte_index] = 0;
+        }
+    }
+}
+
+fn String compose_the_bucket_key(AddressKey* bucket_key) @private
+{
+    DString key_builder = dstring::temp();
+    key_builder.appendf("%d", bucket_key.address_byte_count);
+    foreach (byte_index, key_byte : bucket_key.address_bytes[:(sz)bucket_key.address_byte_count])
+    {
+        key_builder.appendf(byte_index == 0 ? ":%d" : ".%d", (int)key_byte);
+    }
+    return key_builder.str_view();
+}
+
+fn bool get_the_rightmost_public_address_from_the_forwardeds(String forwardeds, AddressKey* out_key) @private
+{
+    sz list_byte_count = forwardeds.len;
+    sz entry_end_index = list_byte_count;
+    while (entry_end_index > 0)
+    {
+        sz entry_start_index = entry_end_index;
+        while (entry_start_index > 0 && forwardeds[entry_start_index - 1] != ',')
+        {
+            entry_start_index = entry_start_index - 1;
+        }
+        if (entry_end_index > entry_start_index)
+        {
+            String trimmed_entry = forwardeds[entry_start_index..entry_end_index - 1].trim();
+            if (trimmed_entry.len > 0)
+            {
+                AddressKey candidate_key = {};
+                if (parse_the_address(trimmed_entry, &candidate_key) && check_if_the_address_is_public_unicast(&candidate_key))
+                {
+                    copy_the_address_key(out_key, &candidate_key);
+                    return true;
+                }
+            }
+        }
+        if (entry_start_index > 0)
+        {
+            entry_start_index = entry_start_index - 1;
+        }
+        entry_end_index = entry_start_index;
+    }
+    return false;
+}
+
+
+struct TrustedProxyEntry
+{
+    char[16] address_bytes;
+    int address_byte_count;
+    int prefix_bit_count;
+}
+
+TrustedProxyEntry[RATE_LIMIT_MAXIMUM_TRUSTED_PROXY_COUNT] the_trusted_proxy_entrys;
+int the_trusted_proxy_entry_count = 0;
+bool the_trusted_proxy_list_was_read = false;
+
+fn bool append_the_trusted_proxy_entry(AddressKey* proxy_key, int prefix_bit_count) @private
+{
+    if (the_trusted_proxy_entry_count >= RATE_LIMIT_MAXIMUM_TRUSTED_PROXY_COUNT)
+    {
+        return false;
+    }
+    TrustedProxyEntry* proxy_entry = &the_trusted_proxy_entrys[the_trusted_proxy_entry_count];
+    proxy_entry.address_bytes = proxy_key.address_bytes;
+    proxy_entry.address_byte_count = proxy_key.address_byte_count;
+    proxy_entry.prefix_bit_count = prefix_bit_count;
+    the_trusted_proxy_entry_count = the_trusted_proxy_entry_count + 1;
+    return true;
+}
+
+fn bool read_one_trusted_proxy_entry(String entry) @private
+{
+    int prefix_bit_count = -1;
+    String address_part = entry;
+    sz? slash_index = entry.index_of_char('/');
+    if (@ok(slash_index))
+    {
+        address_part = entry[:slash_index!!];
+        String prefix = entry[slash_index!! + 1..];
+        if (prefix.len == 0)
+        {
+            return false;
+        }
+        long? parsed_prefix_number = read_the_whole_number_from_the_text_span(prefix);
+        if (!@ok(parsed_prefix_number) || parsed_prefix_number!! < 0 || parsed_prefix_number!! > 128)
+        {
+            return false;
+        }
+        prefix_bit_count = (int)parsed_prefix_number!!;
+    }
+    AddressKey proxy_key = {};
+    if (!parse_the_address(address_part, &proxy_key))
+    {
+        return false;
+    }
+    int address_bit_count = proxy_key.address_byte_count * 8;
+    if (prefix_bit_count < 0)
+    {
+        prefix_bit_count = address_bit_count;
+    }
+    if (prefix_bit_count > address_bit_count)
+    {
+        return false;
+    }
+    return append_the_trusted_proxy_entry(&proxy_key, prefix_bit_count);
+}
+
+fn bool check_if_the_address_is_under_the_proxy_entry(AddressKey* address_key, TrustedProxyEntry* proxy_entry) @private
+{
+    if (address_key.address_byte_count != proxy_entry.address_byte_count)
+    {
+        return false;
+    }
+    int whole_byte_count = proxy_entry.prefix_bit_count / 8;
+    int remaining_bit_count = proxy_entry.prefix_bit_count % 8;
+    if (address_key.address_bytes[:(sz)whole_byte_count] != proxy_entry.address_bytes[:(sz)whole_byte_count])
+    {
+        return false;
+    }
+    if (remaining_bit_count == 0)
+    {
+        return true;
+    }
+    int boundary_mask = (int)(0xffU << (8 - remaining_bit_count)) & 0xff;
+    return ((int)address_key.address_bytes[whole_byte_count] & boundary_mask) == ((int)proxy_entry.address_bytes[whole_byte_count] & boundary_mask);
+}
+
+
+struct PermitBucket
+{
+    long started_milliseconds;
+    uint previous_count;
+    uint current_count;
+}
+
+struct PermitTable
+{
+    int permits_per_minute;
+    bool trust_proxy;
+    Mutex table_mutex;
+    map::HashMap{String, PermitBucket} bucket_table;
+}
+
+fn PermitTable* get_the_permit_table(RateLimiter* rate_limiter) @private
+{
+    return &rate_limiter.permit_table;
+}
+
+fn void advance_the_bucket(PermitBucket* permit_bucket, long now_milliseconds) @private
+{
+    long elapsed_milliseconds = now_milliseconds - permit_bucket.started_milliseconds;
+    if (elapsed_milliseconds >= 2 * RATE_LIMIT_WINDOW_MILLISECONDS)
+    {
+        permit_bucket.started_milliseconds = now_milliseconds;
+        permit_bucket.previous_count = 0;
+        permit_bucket.current_count = 0;
+    }
+    else if (elapsed_milliseconds >= RATE_LIMIT_WINDOW_MILLISECONDS)
+    {
+        permit_bucket.started_milliseconds = permit_bucket.started_milliseconds + RATE_LIMIT_WINDOW_MILLISECONDS;
+        permit_bucket.previous_count = permit_bucket.current_count;
+        permit_bucket.current_count = 0;
+    }
+}
+
+fn double get_the_bucket_load(PermitBucket* permit_bucket, long now_milliseconds) @private
+{
+    long elapsed_milliseconds = now_milliseconds - permit_bucket.started_milliseconds;
+    double decay_value = 1.0 - (double)elapsed_milliseconds / (double)RATE_LIMIT_WINDOW_MILLISECONDS;
+    decay_value = math::clamp(decay_value, 0.0, 1.0);
+    return (double)permit_bucket.previous_count * decay_value + (double)permit_bucket.current_count;
+}
+
+fn long count_the_retry_after_seconds(PermitBucket* permit_bucket, long now_milliseconds, int permits_per_minute) @private
+{
+    double elapsed_seconds = (double)(now_milliseconds - permit_bucket.started_milliseconds) / 1000.0;
+    double window_seconds = (double)RATE_LIMIT_WINDOW_SECONDS;
+    double wait_seconds;
+    if (permit_bucket.current_count >= (uint)permits_per_minute || permit_bucket.previous_count == 0)
+    {
+        wait_seconds = window_seconds - elapsed_seconds;
+    }
+    else
+    {
+        double room_value = (double)(permits_per_minute - (int)permit_bucket.current_count) / (double)permit_bucket.previous_count;
+        wait_seconds = window_seconds * (1.0 - room_value) - elapsed_seconds;
+    }
+    wait_seconds = math::max(wait_seconds, 0.0);
+    long retry_after_seconds = (long)wait_seconds + 1;
+    retry_after_seconds = math::min(retry_after_seconds, RATE_LIMIT_WINDOW_SECONDS + 1);
+    return retry_after_seconds;
+}
+
+fn void evict_the_stale_buckets(PermitTable* permit_table, long now_milliseconds) @private
+{
+    List{String} stale_keys;
+    stale_keys.init(tmem);
+    defer stale_keys.free();
+    foreach (it : permit_table.bucket_table.iter())
+    {
+        if (now_milliseconds - it.value.started_milliseconds >= 2 * RATE_LIMIT_WINDOW_MILLISECONDS)
+        {
+            stale_keys.push(it.key);
+        }
+    }
+    foreach (String stale_key : stale_keys)
+    {
+        permit_table.bucket_table.remove(stale_key);
+    }
+}
+
+fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* caller_key, long* out_retry_after_seconds) @private
+{
+    AddressKey bucket_key_storage = {};
+    build_the_bucket_key(caller_key, &bucket_key_storage);
+    String bucket_key = compose_the_bucket_key(&bucket_key_storage);
+    long now_milliseconds = get_the_monotonic_milliseconds();
+    permit_table.table_mutex.lock();
+    defer permit_table.table_mutex.unlock();
+    if (permit_table.bucket_table.len() >= RATE_LIMIT_MAXIMUM_BUCKET_COUNT)
+    {
+        evict_the_stale_buckets(permit_table, now_milliseconds);
+    }
+    PermitBucket*? bucket_option = permit_table.bucket_table.get_ref(bucket_key);
+    if (!@ok(bucket_option))
+    {
+        if (permit_table.bucket_table.len() >= RATE_LIMIT_MAXIMUM_BUCKET_COUNT)
+        {
+            *out_retry_after_seconds = RATE_LIMIT_WINDOW_SECONDS + 1;
+            return false;
+        }
+        PermitBucket fresh_bucket = { .started_milliseconds = now_milliseconds, .previous_count = 0, .current_count = 0 };
+        permit_table.bucket_table.set(bucket_key, fresh_bucket);
+        bucket_option = permit_table.bucket_table.get_ref(bucket_key);
+    }
+    PermitBucket* permit_bucket = bucket_option!!;
+    advance_the_bucket(permit_bucket, now_milliseconds);
+    if (get_the_bucket_load(permit_bucket, now_milliseconds) >= (double)permit_table.permits_per_minute)
+    {
+        *out_retry_after_seconds = count_the_retry_after_seconds(permit_bucket, now_milliseconds, permit_table.permits_per_minute);
+        return false;
+    }
+    permit_bucket.current_count = permit_bucket.current_count + 1;
+    return true;
+}
+
+
+fn void find_the_caller_address(PermitTable* permit_table, Request* request, String peer_address, AddressKey* out_caller_key) @private
+{
+    AddressKey peer_key = {};
+    if (!parse_the_address(peer_address, &peer_key))
+    {
+        peer_key.address_byte_count = 0;
+    }
+    if (!permit_table.trust_proxy || !check_if_the_peer_may_name_the_caller(peer_address))
+    {
+        copy_the_address_key(out_caller_key, &peer_key);
+        return;
+    }
+    AddressKey edge_key = {};
+    if (parse_the_address(get_the_header(request, "cf-connecting-ip"), &edge_key) && check_if_the_address_is_public_unicast(&edge_key))
+    {
+        copy_the_address_key(out_caller_key, &edge_key);
+        return;
+    }
+    String forwarded = get_the_header(request, "x-forwarded-for");
+    if (forwarded.len > 0 && get_the_rightmost_public_address_from_the_forwardeds(forwarded, &edge_key))
+    {
+        copy_the_address_key(out_caller_key, &edge_key);
+        return;
+    }
+    copy_the_address_key(out_caller_key, &peer_key);
+}
+
+
+fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
+{
+    the_trusted_proxy_entry_count = 0;
+    the_trusted_proxy_list_was_read = true;
+    String? proxy_list_option = env::tget_var(RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME);
+    if (@ok(proxy_list_option))
+    {
+        foreach (String entry : proxy_list_option!!.split(tmem, ","))
+        {
+            String trimmed_entry = entry.trim();
+            if (trimmed_entry.len > 0)
+            {
+                if (!read_one_trusted_proxy_entry(trimmed_entry))
+                {
+                    io::eprintn(RATE_LIMIT_TRUSTED_PROXY_ENTRY_WARNING_TEXT);
+                }
+            }
+        }
+    }
+    if (the_trusted_proxy_entry_count == 0 && trust_proxy)
+    {
+        io::eprintn(RATE_LIMIT_TRUSTED_PROXY_WARNING_TEXT);
+    }
+}
+
+fn bool check_if_the_peer_may_name_the_caller(String peer_address)
+{
+    if (the_trusted_proxy_entry_count == 0)
+    {
+        return true;
+    }
+    AddressKey peer_key = {};
+    if (!parse_the_address(peer_address, &peer_key))
+    {
+        return false;
+    }
+    foreach (&proxy_entry : the_trusted_proxy_entrys[:the_trusted_proxy_entry_count])
+    {
+        if (check_if_the_address_is_under_the_proxy_entry(&peer_key, proxy_entry))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn sz count_the_rate_limiter_buckets_for_the_test(RateLimiter* rate_limiter)
+{
+    if (rate_limiter == null)
+    {
+        return 0;
+    }
+    PermitTable* permit_table = get_the_permit_table(rate_limiter);
+    permit_table.table_mutex.lock();
+    defer permit_table.table_mutex.unlock();
+    return permit_table.bucket_table.len();
+}
+
+fn RateLimiter* create_the_rate_limiter(int permits_per_minute, bool trust_proxy)
+{
+    if (permits_per_minute < 1)
+    {
+        return null;
+    }
+    if (!the_trusted_proxy_list_was_read)
+    {
+        the_trusted_proxy_list_was_read = true;
+        read_the_trusted_proxy_list_from_the_environment(trust_proxy);
+    }
+    RateLimiter* rate_limiter = mem::new(RateLimiter);
+    rate_limiter.permit_table.permits_per_minute = permits_per_minute;
+    rate_limiter.permit_table.trust_proxy = trust_proxy;
+    rate_limiter.permit_table.table_mutex.init()!!;
+    rate_limiter.permit_table.bucket_table.init(mem);
+    return rate_limiter;
+}
+
+fn void dispose_the_rate_limiter(RateLimiter* rate_limiter)
+{
+    if (rate_limiter == null)
+    {
+        return;
+    }
+    rate_limiter.permit_table.bucket_table.free();
+    rate_limiter.permit_table.table_mutex.destroy();
+    mem::free(rate_limiter);
+}
+
+fn bool check_if_the_client_is_allowed_by_the_rate_limit(RateLimiter* rate_limiter, Request* request, String peer_address, HttpResponse* response, RateLimitRefusalFn write_the_too_many_requests_response)
+{
+    if (rate_limiter == null || request == null || response == null)
+    {
+        return true;
+    }
+    PermitTable* permit_table = get_the_permit_table(rate_limiter);
+    AddressKey caller_key = {};
+    find_the_caller_address(permit_table, request, peer_address, &caller_key);
+    long retry_after_seconds = 0;
+    if (admit_the_caller_to_the_table(permit_table, &caller_key, &retry_after_seconds))
+    {
+        return true;
+    }
+    if (write_the_too_many_requests_response != null)
+    {
+        write_the_too_many_requests_response(response, RATE_LIMIT_FROZEN_REFUSAL_MESSAGE_TEXT, retry_after_seconds);
+    }
+    return false;
+}
+
+
+struct LoginWindow
+{
+    uint failure_count;
+    long window_start_milliseconds;
+}
+
+Mutex the_login_throttle_mutex;
+Atomic{int} the_login_throttle_mutex_stage = { .data = 0 };
+
+fn void ensure_the_login_throttle_mutex_is_ready() @private
+{
+    if (the_login_throttle_mutex_stage.load() == 2)
+    {
+        return;
+    }
+    int expected_stage = 0;
+    if (the_login_throttle_mutex_stage.compare_exchange(&expected_stage, 1))
+    {
+        the_login_throttle_mutex.init()!!;
+        the_login_throttle_mutex_stage.store(2);
+        return;
+    }
+    while (the_login_throttle_mutex_stage.load() != 2)
+    {
+    }
+}
+
+map::HashMap{String, LoginWindow}* the_login_window_table = null;
+
+long the_login_throttle_blind_start_milliseconds = 0;
+
+long the_login_store_refusal_count_for_the_test = 0;
+
+enum LoginStoreOutcome : int
+{
+    LOGIN_STORE_STORED,
+    LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP,
+    LOGIN_STORE_REFUSED_BY_MEMORY,
+}
+
+fn String build_the_email_key(String email) @private
+{
+    return email.trim().to_lower_tcopy();
+}
+
+fn bool check_if_the_login_window_is_stale(LoginWindow* login_window, long now_milliseconds) @private
+{
+    return now_milliseconds - login_window.window_start_milliseconds >= LOGIN_THROTTLE_WINDOW_MILLISECONDS;
+}
+
+fn void evict_the_stale_login_windows(long now_milliseconds) @private
+{
+    List{String} stale_email_keys;
+    stale_email_keys.init(tmem);
+    defer stale_email_keys.free();
+    foreach (it : the_login_window_table.iter())
+    {
+        if (check_if_the_login_window_is_stale(&it.value, now_milliseconds))
+        {
+            stale_email_keys.push(it.key);
+        }
+    }
+    foreach (String stale_email_key : stale_email_keys)
+    {
+        the_login_window_table.remove(stale_email_key);
+    }
+}
+
+fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_milliseconds, LoginWindow** out_login_window) @private
+{
+    *out_login_window = null;
+    sz tracked_count = the_login_window_table.len();
+    if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS)
+    {
+        evict_the_stale_login_windows(now_milliseconds);
+        tracked_count = the_login_window_table.len();
+    }
+    LoginWindow*? login_window_option = the_login_window_table.get_ref(email_key);
+    if (@ok(login_window_option))
+    {
+        *out_login_window = login_window_option!!;
+        return LOGIN_STORE_STORED;
+    }
+    if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS)
+    {
+        return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
+    }
+    LoginWindow fresh_login_window = { .failure_count = 0, .window_start_milliseconds = now_milliseconds };
+    the_login_window_table.set(email_key, fresh_login_window);
+    *out_login_window = the_login_window_table.get_ref(email_key)!!;
+    return LOGIN_STORE_STORED;
+}
+
+fn void raise_the_login_throttle_blind_latch(long now_milliseconds) @private
+{
+    the_login_throttle_blind_start_milliseconds = now_milliseconds;
+}
+
+fn bool check_if_the_login_is_throttled(String email, long* retry_after_seconds_out)
+{
+    if (retry_after_seconds_out != null)
+    {
+        *retry_after_seconds_out = 0;
+    }
+    if (email.len == 0)
+    {
+        return false;
+    }
+    long now_milliseconds = get_the_monotonic_milliseconds();
+    ensure_the_login_throttle_mutex_is_ready();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    long blind_elapsed_milliseconds = now_milliseconds - the_login_throttle_blind_start_milliseconds;
+    if (the_login_throttle_blind_start_milliseconds != 0 && blind_elapsed_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
+    {
+        if (retry_after_seconds_out != null)
+        {
+            long remaining_milliseconds = LOGIN_THROTTLE_WINDOW_MILLISECONDS - blind_elapsed_milliseconds;
+            *retry_after_seconds_out = remaining_milliseconds / 1000 + 1;
+        }
+        return true;
+    }
+    if (the_login_window_table == null)
+    {
+        return false;
+    }
+    String email_key = build_the_email_key(email);
+    LoginWindow*? login_window_option = the_login_window_table.get_ref(email_key);
+    if (!@ok(login_window_option))
+    {
+        return false;
+    }
+    LoginWindow* login_window = login_window_option!!;
+    if (login_window.failure_count >= LOGIN_THROTTLE_FAILURE_LIMIT && now_milliseconds - login_window.window_start_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
+    {
+        if (retry_after_seconds_out != null)
+        {
+            long remaining_milliseconds = login_window.window_start_milliseconds + LOGIN_THROTTLE_WINDOW_MILLISECONDS - now_milliseconds;
+            *retry_after_seconds_out = remaining_milliseconds / 1000 + 1;
+        }
+        return true;
+    }
+    return false;
+}
+
+fn bool start_the_login_throttle_table()
+{
+    ensure_the_login_throttle_mutex_is_ready();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    if (the_login_window_table == null)
+    {
+        the_login_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_window_table.init(mem);
+    }
+    return the_login_window_table != null;
+}
+
+fn bool check_if_the_login_throttle_is_healthy()
+{
+    return the_login_window_table != null;
+}
+
+fn void dispose_the_login_throttle_table()
+{
+    ensure_the_login_throttle_mutex_is_ready();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    if (the_login_window_table != null)
+    {
+        the_login_window_table.free();
+        mem::free(the_login_window_table);
+        the_login_window_table = null;
+    }
+    the_login_throttle_blind_start_milliseconds = 0;
+}
+
+fn void save_the_login_failure(String email)
+{
+    if (email.len == 0)
+    {
+        return;
+    }
+    ensure_the_login_throttle_mutex_is_ready();
+    String email_key = build_the_email_key(email);
+    long now_milliseconds = get_the_monotonic_milliseconds();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    if (the_login_window_table == null)
+    {
+        the_login_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_window_table.init(mem);
+    }
+    LoginWindow* login_window = null;
+    LoginStoreOutcome store_outcome = LOGIN_STORE_STORED;
+    if (the_login_store_refusal_count_for_the_test > 0)
+    {
+        the_login_store_refusal_count_for_the_test = the_login_store_refusal_count_for_the_test - 1;
+        store_outcome = LOGIN_STORE_REFUSED_BY_MEMORY;
+    }
+    else
+    {
+        store_outcome = find_or_create_the_login_window(email_key, now_milliseconds, &login_window);
+    }
+    if (store_outcome == LOGIN_STORE_REFUSED_BY_MEMORY)
+    {
+        raise_the_login_throttle_blind_latch(now_milliseconds);
+    }
+    else if (store_outcome == LOGIN_STORE_STORED && login_window != null)
+    {
+        if (now_milliseconds - login_window.window_start_milliseconds >= LOGIN_THROTTLE_WINDOW_MILLISECONDS)
+        {
+            login_window.failure_count = 0;
+            login_window.window_start_milliseconds = now_milliseconds;
+        }
+        login_window.failure_count = login_window.failure_count + 1;
+    }
+}
+
+fn void arm_the_login_store_refusal_for_the_test(long refusal_count)
+{
+    ensure_the_login_throttle_mutex_is_ready();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    the_login_store_refusal_count_for_the_test = refusal_count;
+}
+
+fn void clear_the_login_throttle_for_the_test()
+{
+    ensure_the_login_throttle_mutex_is_ready();
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    the_login_store_refusal_count_for_the_test = 0;
+    the_login_throttle_blind_start_milliseconds = 0;
+    if (the_login_window_table != null)
+    {
+        the_login_window_table.free();
+        mem::free(the_login_window_table);
+        the_login_window_table = null;
+    }
+}
+
+fn void clear_the_login_failures(String email)
+{
+    if (email.len == 0 || the_login_window_table == null)
+    {
+        return;
+    }
+    ensure_the_login_throttle_mutex_is_ready();
+    String email_key = build_the_email_key(email);
+    the_login_throttle_mutex.lock();
+    defer the_login_throttle_mutex.unlock();
+    the_login_window_table.remove(email_key);
+}

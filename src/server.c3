@@ -1,0 +1,670 @@
+module foundation::http;
+
+
+import std::io;
+import std::atomic::types;
+import std::collections::list;
+import std::core::mem;
+import std::core::string;
+import std::net;
+import std::net::os;
+import std::net::tcp;
+import std::os::env;
+import std::thread;
+import std::time;
+import libc;
+
+
+const int SERVER_WORKER_THREAD_CEILING = 4096;
+const int SERVER_CONNECTION_QUEUE_CAPACITY = 1024;
+const int SERVER_LISTEN_BACKLOG = 1024;
+const int SERVER_KEEP_ALIVE_IDLE_SECONDS = 60;
+const int SERVER_KEEP_ALIVE_INTERVAL_SECONDS = 10;
+const int SERVER_HEADER_PHASE_TIMEOUT_SECONDS = 15;
+const sz SERVER_WORKER_STACK_BYTE_COUNT = 512 * 1024;
+const long SERVER_DRAIN_LIMIT_MILLISECONDS = 20 * 1000;
+const long SERVER_DRAIN_POLL_MILLISECONDS = 250;
+const int SERVER_ACCEPT_POLL_MILLISECONDS = 200;
+
+const sz SERVER_MAXIMUM_BODY_BYTE_COUNT = 2 * 1024 * 1024;
+
+const sz SERVER_STANDARD_BODY_BYTE_COUNT = 1024 * 1024;
+
+const sz SERVER_UPLOAD_BODY_BYTE_COUNT = 12 * 1024 * 1024;
+
+const String SERVER_SEARCH_HOT_NEARBY_PATH_TEXT = "/api/listings/nearby";
+const String SERVER_SEARCH_HOT_RECOMMENDED_PATH_TEXT = "/api/listings/recommended";
+const String SERVER_SEARCH_HOT_AVAILABILITY_PATH_TEXT = "/availability";
+
+const String SERVER_UPLOAD_BODY_PATH_TEXT = "/api/listings/files";
+
+excuse
+{
+    SERVER_BIND_REFUSED,
+}
+
+
+const CInt SERVER_IPPROTO_TCP_LEVEL = 6;
+const CInt SERVER_SOL_SOCKET_LEVEL = env::DARWIN ??? 0xffff : 7;
+const CInt SERVER_TCP_NODELAY_OPTION = 1;
+const CInt SERVER_KEEP_ALIVE_IDLE_OPTION = env::DARWIN ??? 0x10 : 4;
+const CInt SERVER_KEEP_ALIVE_INTERVAL_OPTION = env::DARWIN ??? 0x101 : 5;
+const CInt SERVER_SO_KEEPALIVE_OPTION = env::DARWIN ??? 0x0008 : 1;
+const CInt SERVER_SO_RCVTIMEO_OPTION = env::DARWIN ??? 0x1006 : 20;
+const CInt SERVER_SO_SNDTIMEO_OPTION = env::DARWIN ??? 0x1005 : 21;
+const CInt SERVER_SO_NOSIGPIPE_OPTION = env::DARWIN ??? 0x1022 : 0;
+
+struct ServerTimeval
+{
+    CLong seconds;
+    CLong microseconds;
+}
+
+
+struct ServerConfiguration
+{
+    String bind;
+    bool is_development;
+    int worker_count;
+    bool access_log_enabled;
+}
+
+const String WORKER_COUNT_ENVIRONMENT_NAME = "ALUGUE_WORKERS";
+const int WORKER_COUNT_MINIMUM = 1;
+const int WORKER_COUNT_CEILING = 4096;
+
+const int WORKER_COUNT_DEFAULT = 24;
+
+struct ConnectionTask
+{
+    Server* server;
+    TcpSocket socket;
+}
+
+struct Server
+{
+    TcpServerSocket listen_socket;
+    bool is_development;
+    bool access_log_enabled;
+    ApplicationState* application_state;
+    Router* router;
+
+    ThreadPool worker_pool;
+
+    Mutex active_sockets_mutex;
+    List{NativeSocket} active_sockets;
+
+    Atomic{bool} stop_is_requested;
+    Atomic{int} open_request_count;
+}
+
+Atomic{bool} the_termination_signal_arrived;
+
+
+fn sz read_the_socket_bytes(void* source_context, char[] destination, long maximum_wait_milliseconds)
+{
+    TcpSocket* socket = (TcpSocket*)source_context;
+    while (true)
+    {
+        Poll[1] read_polls;
+        read_polls[0].socket = socket.sock;
+        read_polls[0].events = PollSubscribe.ANY_READ;
+        ulong? ready_count = net::poll(read_polls[..], (Duration)maximum_wait_milliseconds * time::MS);
+        if (!@ok(ready_count))
+        {
+            if (@catch(ready_count) == io::INTERRUPTED)
+            {
+                continue;
+            }
+            return (sz)-1;
+        }
+        if (ready_count!! == 0)
+        {
+            return (sz)-2;
+        }
+        sz? received_byte_count = socket.read(destination);
+        if (!@ok(received_byte_count))
+        {
+            if (@catch(received_byte_count) == io::INTERRUPTED)
+            {
+                continue;
+            }
+            return (sz)-1;
+        }
+        return received_byte_count!!;
+    }
+}
+
+fn sz write_the_socket_bytes(void* sink_context, String bytes)
+{
+    TcpSocket* socket = (TcpSocket*)sink_context;
+    if (catch socket.write(bytes))
+    {
+        return (sz)-1;
+    }
+    return bytes.len;
+}
+
+
+fn sz get_the_body_byte_count_cap_for_the_request(Request* request) @private
+{
+    if (request == null)
+    {
+        return SERVER_STANDARD_BODY_BYTE_COUNT;
+    }
+    if (request.target_path.ends_with(SERVER_UPLOAD_BODY_PATH_TEXT))
+    {
+        return SERVER_UPLOAD_BODY_BYTE_COUNT;
+    }
+    if (request.target_path.ends_with(SERVER_SEARCH_HOT_NEARBY_PATH_TEXT) || request.target_path.ends_with(SERVER_SEARCH_HOT_RECOMMENDED_PATH_TEXT) || request.target_path.ends_with(SERVER_SEARCH_HOT_AVAILABILITY_PATH_TEXT))
+    {
+        return SERVER_MAXIMUM_BODY_BYTE_COUNT;
+    }
+    return SERVER_STANDARD_BODY_BYTE_COUNT;
+}
+
+fn void write_the_payload_too_large_response(HttpResponse* response) @private
+{
+    write_text_to_the_response(response, HTTP_STATUS_PAYLOAD_TOO_LARGE, "length limit exceeded");
+}
+
+fn void write_the_read_refusal_response(HttpResponse* response, RequestReader* reader) @private
+{
+    switch (reader.last_refusal_kind)
+    {
+        case RequestRefusalKind.BODY_TOO_LARGE:
+            write_the_payload_too_large_response(response);
+            return;
+        case RequestRefusalKind.REQUEST_LINE_TOO_LONG:
+            write_text_to_the_response(response, 414, "URI Too Long");
+            return;
+        case RequestRefusalKind.HEADER_SECTION_TOO_LARGE:
+            write_text_to_the_response(response, 431, "Request Header Fields Too Large");
+            return;
+        case RequestRefusalKind.HEADER_PHASE_TIMED_OUT:
+        case RequestRefusalKind.BODY_PHASE_TIMED_OUT:
+            write_text_to_the_response(response, 408, "Request Timeout");
+            return;
+        case RequestRefusalKind.ARENA_EXHAUSTED:
+            write_the_internal_error_to_the_response(response, "the request arena is exhausted");
+            return;
+        case RequestRefusalKind.NONE:
+            return;
+    }
+}
+
+fn void write_the_path_number_parse_failure_response(HttpResponse* response, RouteMatch* route_match) @private
+{
+    write_text_to_the_response(response, 400, string::tformat("Invalid URL: Cannot parse value at index %d with value `%s` to a `i64`", *route_match.path_number_parse_failure_parameter_index, *route_match.path_number_parse_failure_segment));
+}
+
+fn void append_the_method_token_to_the_allow(DString* allow_header, String method_token) @private
+{
+    if (allow_header.len() > 0)
+    {
+        allow_header.append(",");
+    }
+    allow_header.append(method_token);
+}
+
+fn void write_the_method_not_allowed_response(HttpResponse* response, RouteMatch* route_match) @private
+{
+    write_the_status_line_to_the_response(response, 405);
+    foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+    {
+        if (method == "QUERY")
+        {
+            write_the_header_to_the_response(response, "allow", "GET, QUERY, OPTIONS");
+            return;
+        }
+    }
+    DString allow_header = dstring::temp();
+    String[2] precedences = { "PUT", "DELETE" };
+    foreach (String precedence : precedences)
+    {
+        foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+        {
+            if (method == precedence)
+            {
+                append_the_method_token_to_the_allow(&allow_header, precedence);
+            }
+        }
+    }
+    foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+    {
+        if (method == "PUT" || method == "DELETE")
+        {
+            continue;
+        }
+        append_the_method_token_to_the_allow(&allow_header, method);
+        if (method == "GET")
+        {
+            append_the_method_token_to_the_allow(&allow_header, "HEAD");
+        }
+    }
+    if (allow_header.len() > 0)
+    {
+        write_the_header_to_the_response(response, "allow", allow_header.str_view());
+    }
+}
+
+
+fn void write_the_too_many_requests_refusal_to_the_response(HttpResponse* response, String frozen_message, long retry_after_seconds) @private
+{
+    ErrorModel too_many_requests_error = build_the_copied_error(ErrorKind.INVALID, frozen_message);
+    write_error_to_the_response(response, &too_many_requests_error);
+    response.status = RATE_LIMIT_STATUS_TOO_MANY_REQUESTS;
+    write_the_retry_after_header_to_the_response(response, retry_after_seconds);
+}
+
+fn bool carries_the_response_a_status(HttpResponse* response) @private
+{
+    return response.status != 0;
+}
+
+fn bool append_the_body_bytes_to_the_response(HttpResponse* response, String bytes) @private
+{
+    response.body_buffer.append_bytes(bytes);
+    return true;
+}
+
+fn void write_the_information_line_to_the_log(String line) @private
+{
+    io::eprintn(line);
+}
+
+
+fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, String peer_address, DString* head_buffer) @private
+{
+    long started_milliseconds = get_the_monotonic_milliseconds();
+    HttpResponse* response = create_the_response();
+    String request_identity = create_the_request_id();
+    write_the_header_to_the_response(response, HTTP_REQUEST_NUMBER_HEADER, request_identity);
+    bool is_head_request = request.method == "HEAD";
+    CorsResponseSeam cors_seam;
+    cors_seam.write_the_header = &write_the_header_to_the_response;
+    cors_seam.write_the_status = &write_the_status_line_to_the_response;
+    cors_seam.carries_a_status = &carries_the_response_a_status;
+    cors_seam.clear_the_body = &clear_the_body_of_the_response;
+    StaticFileResponseSeam static_seam;
+    static_seam.write_the_header = &write_the_header_to_the_response;
+    static_seam.append_the_body_bytes = &append_the_body_bytes_to_the_response;
+    static_seam.write_the_status = &write_the_status_line_to_the_response;
+    static_seam.clear_the_body = &clear_the_body_of_the_response;
+    static_seam.write_the_photo_miss_envelope = &write_the_not_found_error_to_the_response;
+    String[1] no_origins = { "" };
+    RouteMatch route_match;
+    RouteHandler handler_function = find_the_route_for_the_request(server.router, request, &route_match);
+    if (check_if_the_request_is_a_preflight(request))
+    {
+        if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
+        {
+            write_the_cors_headers_to_the_response(request, response, no_origins[:0], cors_seam);
+        }
+    }
+    else
+    {
+        if (request.target_path.starts_with(HTTP_PHOTOS_PATH_PREFIX_TEXT))
+        {
+            if (request.method != "GET" && !is_head_request)
+            {
+                write_the_status_line_to_the_response(response, 405);
+                write_the_header_to_the_response(response, "allow", "GET,HEAD");
+            }
+            else if (check_if_the_client_is_allowed_by_the_rate_limit(null, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
+            {
+                (void)serve_the_static_file(null, request, response, static_seam);
+            }
+        }
+        else
+        {
+            if (route_match.kind == RouteMatchKind.METHOD_NOT_ALLOWED)
+            {
+                write_the_method_not_allowed_response(response, &route_match);
+            }
+            else if (handler_function == null)
+            {
+                write_the_status_line_to_the_response(response, 404);
+            }
+            else if (request.body_bytes.len > get_the_body_byte_count_cap_for_the_request(request))
+            {
+                write_the_payload_too_large_response(response);
+            }
+            else if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
+            {
+                if (route_match.path_number_parse_failure_segment != null)
+                {
+                    write_the_path_number_parse_failure_response(response, &route_match);
+                }
+                else
+                {
+                    handler_function(request, response, server.application_state);
+                    write_the_negotiated_body_to_the_response(request, response);
+                }
+            }
+        }
+        write_the_cors_headers_to_the_response(request, response, no_origins[:0], cors_seam);
+    }
+    if (is_head_request)
+    {
+        clear_the_body_of_the_response(response);
+    }
+    bool will_close = !request.keep_alive || server.stop_is_requested.load();
+    if (will_close && request.http_version == "HTTP/1.1")
+    {
+        write_the_header_to_the_response(response, "connection", "close");
+    }
+    bool was_sent = send_the_response_to_the_client_with_head_buffer(response, socket, server.is_development, head_buffer);
+    if (server.access_log_enabled)
+    {
+        write_the_access_log_line(request_identity, request, response.status, get_the_monotonic_milliseconds() - started_milliseconds, &write_the_information_line_to_the_log);
+    }
+    dispose_the_response(response);
+    return was_sent && request.keep_alive && !server.stop_is_requested.load();
+}
+
+fn void serve_the_connection(Server* server, TcpSocket* socket) @private
+{
+    String peer_address = "";
+    InetAddress? peer_address_maybe = socket.peer_address();
+    if (@ok(peer_address_maybe))
+    {
+        peer_address = peer_address_maybe!!.to_tstring();
+    }
+    RequestReader* reader = create_the_request_reader(socket, &read_the_socket_bytes, &write_the_socket_bytes);
+    if (reader == null)
+    {
+        (void)socket.close();
+        return;
+    }
+    DString head_buffer;
+    head_buffer.init(mem);
+    defer head_buffer.free();
+    bool keep_serving = true;
+    while (keep_serving)
+    {
+        @pool()
+        {
+            Request* request = read_the_request(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
+            if (request == null)
+            {
+                if (reader.last_refusal_kind != RequestRefusalKind.NONE)
+                {
+                    HttpResponse* error_response = create_the_response();
+                    write_the_read_refusal_response(error_response, reader);
+                    send_the_response_to_the_client(error_response, socket, server.is_development);
+                    dispose_the_response(error_response);
+                }
+                keep_serving = false;
+            }
+            else
+            {
+                server.open_request_count.add(1);
+                keep_serving = serve_one_request(server, socket, request, peer_address, &head_buffer);
+                server.open_request_count.sub(1);
+            }
+        };
+    }
+    dispose_the_request_reader(reader);
+    (void)socket.close();
+}
+
+
+fn void take_note_of_the_active_socket(Server* server, NativeSocket socket_descriptor) @private
+{
+    server.active_sockets_mutex.lock();
+    server.active_sockets.push(socket_descriptor);
+    server.active_sockets_mutex.unlock();
+}
+
+fn void forget_the_active_socket(Server* server, NativeSocket socket_descriptor) @private
+{
+    server.active_sockets_mutex.lock();
+    NativeSocket[] active_sockets = server.active_sockets.array_view();
+    foreach (int connection_index, NativeSocket active_descriptor : active_sockets)
+    {
+        if (active_descriptor == socket_descriptor)
+        {
+            active_sockets[connection_index] = active_sockets[active_sockets.len - 1];
+            (void)server.active_sockets.pop();
+            break;
+        }
+    }
+    server.active_sockets_mutex.unlock();
+}
+
+
+fn void run_the_accept_loop(void* context) @private
+{
+    Server* server = (Server*)context;
+    while (!server.stop_is_requested.load())
+    {
+        Poll[1] listen_polls;
+        listen_polls[0].socket = server.listen_socket.sock;
+        listen_polls[0].events = PollSubscribe.ANY_READ;
+        ulong? ready_count = net::poll(listen_polls[..], (Duration)SERVER_ACCEPT_POLL_MILLISECONDS * time::MS);
+        if (!@ok(ready_count) || ready_count!! == 0)
+        {
+            continue;
+        }
+        TcpSocket? accepted_socket = tcp::accept(&server.listen_socket);
+        if (!@ok(accepted_socket))
+        {
+            continue;
+        }
+        TcpSocket accepted = accepted_socket!!;
+        set_the_accepted_socket_options(&accepted);
+        if (server.stop_is_requested.load())
+        {
+            (void)accepted.close();
+            break;
+        }
+        ConnectionTask* connection_task = mem::new(ConnectionTask, { .server = server, .socket = accepted });
+        if (catch server.worker_pool.add_task(&run_the_connection_task, connection_task))
+        {
+            (void)connection_task.socket.close();
+            mem::free(connection_task);
+            break;
+        }
+    }
+}
+
+fn void set_the_accepted_socket_options(TcpSocket* socket) @private
+{
+    CInt enable = 1;
+    CInt keep_alive_idle_seconds = SERVER_KEEP_ALIVE_IDLE_SECONDS;
+    CInt keep_alive_interval_seconds = SERVER_KEEP_ALIVE_INTERVAL_SECONDS;
+    os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_TCP_NODELAY_OPTION, &enable, (Socklen_t)CInt::size);
+    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_KEEPALIVE_OPTION, &enable, (Socklen_t)CInt::size);
+    os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_IDLE_OPTION, &keep_alive_idle_seconds, (Socklen_t)CInt::size);
+    os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_INTERVAL_OPTION, &keep_alive_interval_seconds, (Socklen_t)CInt::size);
+    ServerTimeval header_phase_timeout_value = { .seconds = SERVER_HEADER_PHASE_TIMEOUT_SECONDS, .microseconds = 0 };
+    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_RCVTIMEO_OPTION, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
+    os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_SNDTIMEO_OPTION, &header_phase_timeout_value, (Socklen_t)ServerTimeval::size);
+    $if env::DARWIN:
+        os::setsockopt(socket.sock, SERVER_SOL_SOCKET_LEVEL, SERVER_SO_NOSIGPIPE_OPTION, &enable, (Socklen_t)CInt::size);
+    $endif
+}
+
+fn void run_the_connection_task(void* context) @private
+{
+    ConnectionTask* connection_task = (ConnectionTask*)context;
+    NativeSocket socket_descriptor = connection_task.socket.sock;
+    take_note_of_the_active_socket(connection_task.server, socket_descriptor);
+    serve_the_connection(connection_task.server, &connection_task.socket);
+    forget_the_active_socket(connection_task.server, socket_descriptor);
+    mem::free(connection_task);
+}
+
+fn void take_the_termination_signal(CInt signal_number) @private
+{
+    (void)signal_number;
+    the_termination_signal_arrived.store(true);
+}
+
+fn void ignore_the_pipe_signal(CInt signal_number) @private
+{
+    (void)signal_number;
+}
+
+
+fn String? read_the_bind_host_and_port(String bind, int* out_port_number) @private
+{
+    String host = "0.0.0.0";
+    String port = bind;
+    if (bind.starts_with("["))
+    {
+        sz? closing_bracket_index = bind.index_of_char(']');
+        if (!@ok(closing_bracket_index) || closing_bracket_index!! < 2)
+        {
+            return SERVER_BIND_REFUSED~;
+        }
+        host = bind[1:closing_bracket_index!! - 1];
+        port = bind[closing_bracket_index!! + 1..];
+    }
+    else
+    {
+        sz? last_colon_index = bind.rindex_of_char(':');
+        if (@ok(last_colon_index))
+        {
+            host = bind[:last_colon_index!!];
+            port = bind[last_colon_index!! + 1..];
+        }
+    }
+    long? parsed_port_number = read_the_whole_number_from_the_text_span(port);
+    if (!@ok(parsed_port_number) || parsed_port_number!! < 0 || parsed_port_number!! > 65535)
+    {
+        return SERVER_BIND_REFUSED~;
+    }
+    *out_port_number = (int)parsed_port_number!!;
+    return host;
+}
+
+fn int read_the_server_worker_count(ServerConfiguration* configuration) @private
+{
+    int configured_worker_count = configuration != null && configuration.worker_count >= WORKER_COUNT_MINIMUM ? configuration.worker_count : WORKER_COUNT_DEFAULT;
+    String? environment_value = env::tget_var(WORKER_COUNT_ENVIRONMENT_NAME);
+    if (@ok(environment_value))
+    {
+        long? parsed_worker_count = read_the_whole_number_from_the_text_span(environment_value!!);
+        if (@ok(parsed_worker_count) && parsed_worker_count!! >= WORKER_COUNT_MINIMUM)
+        {
+            configured_worker_count = (int)parsed_worker_count!!;
+        }
+    }
+    if (configured_worker_count < WORKER_COUNT_MINIMUM)
+    {
+        configured_worker_count = WORKER_COUNT_MINIMUM;
+    }
+    if (configured_worker_count > SERVER_WORKER_THREAD_CEILING)
+    {
+        configured_worker_count = SERVER_WORKER_THREAD_CEILING;
+    }
+    return configured_worker_count;
+}
+
+fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState* application_state, Router* router)
+{
+    if (configuration == null || configuration.bind.len == 0)
+    {
+        return null;
+    }
+    int port_number = 0;
+    String? bind_host = read_the_bind_host_and_port(configuration.bind, &port_number);
+    if (!@ok(bind_host))
+    {
+        io::eprintn("the server could not bind the configured address");
+        return null;
+    }
+    TcpServerSocket? listen_socket = tcp::listen(bind_host!!, port_number, SERVER_LISTEN_BACKLOG, SocketOption.REUSEADDR);
+    if (!@ok(listen_socket))
+    {
+        io::eprintn("the server could not bind the configured address");
+        return null;
+    }
+    Server* server = mem::new(Server);
+    server.listen_socket = listen_socket!!;
+    server.is_development = configuration.is_development;
+    server.access_log_enabled = configuration.access_log_enabled;
+    server.application_state = application_state;
+    server.router = router;
+    server.stop_is_requested.store(false);
+    server.open_request_count.store(0);
+    server.active_sockets.tinit();
+    if (catch server.active_sockets_mutex.init())
+    {
+        (void)server.listen_socket.close();
+        mem::free(server);
+        return null;
+    }
+    libc::signal(libc::SIGPIPE, &ignore_the_pipe_signal);
+    int configured_worker_count = read_the_server_worker_count(configuration);
+    if (catch server.worker_pool.init(mem, configured_worker_count + 1, SERVER_CONNECTION_QUEUE_CAPACITY, time::DURATION_ZERO, { .stack_size = SERVER_WORKER_STACK_BYTE_COUNT }))
+    {
+        server.active_sockets_mutex.destroy();
+        server.active_sockets.free();
+        (void)server.listen_socket.close();
+        mem::free(server);
+        return null;
+    }
+    if (catch server.worker_pool.prewarm(configured_worker_count + 1))
+    {
+        io::eprintn("the server could not start its worker threads");
+        stop_the_server(server);
+        return null;
+    }
+    if (catch server.worker_pool.add_task(&run_the_accept_loop, server))
+    {
+        io::eprintn("the server could not start its accepter thread");
+        stop_the_server(server);
+        return null;
+    }
+    io::eprintn(string::tformat("listening on %s", configuration.bind));
+    return server;
+}
+
+fn void stop_the_server(Server* server)
+{
+    if (server == null)
+    {
+        return;
+    }
+    server.stop_is_requested.store(true);
+    long drain_started_milliseconds = get_the_monotonic_milliseconds();
+    while (server.open_request_count.load() > 0)
+    {
+        if (get_the_monotonic_milliseconds() - drain_started_milliseconds >= SERVER_DRAIN_LIMIT_MILLISECONDS)
+        {
+            io::eprintn("drain deadline reached — closing with requests still in flight");
+            break;
+        }
+        libc::TimeSpec poll_pause_value = { .s = 0, .ns = SERVER_DRAIN_POLL_MILLISECONDS * 1000 * 1000 };
+        libc::nanosleep(&poll_pause_value, null);
+    }
+    server.active_sockets_mutex.lock();
+    List{NativeSocket} closing_sockets = server.active_sockets;
+    server.active_sockets.tinit();
+    server.active_sockets_mutex.unlock();
+    foreach (NativeSocket closing_descriptor : closing_sockets.array_view())
+    {
+        Socket forced_socket = { .sock = closing_descriptor };
+        (void)forced_socket.shutdown(SocketShutdownHow.BOTH);
+    }
+    closing_sockets.free();
+    server.worker_pool.destroy_now();
+    (void)server.listen_socket.close();
+    server.active_sockets_mutex.destroy();
+    server.active_sockets.free();
+    mem::free(server);
+}
+
+fn void wait_for_the_termination_signal()
+{
+    libc::signal(libc::SIGTERM, &take_the_termination_signal);
+    libc::signal(libc::SIGINT, &take_the_termination_signal);
+    while (!the_termination_signal_arrived.load())
+    {
+        libc::TimeSpec wait_pause_value = { .s = 0, .ns = SERVER_DRAIN_POLL_MILLISECONDS * 1000 * 1000 };
+        libc::nanosleep(&wait_pause_value, null);
+    }
+}
