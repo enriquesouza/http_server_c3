@@ -257,8 +257,14 @@ fn File? open_the_best_variant(String original_path, String accepted_encoding, S
 
 fn bool copy_the_file_into_the_response(File* photo_file, HttpResponse* response, StaticFileResponseSeam seam) @private
 {
-    long? file_size_option = photo_file.size();
-    if (!@ok(file_size_option) || file_size_option!! > STATIC_MAXIMUM_FILE_BYTE_COUNT)
+    if (try file_size = photo_file.size())
+    {
+        if (file_size > STATIC_MAXIMUM_FILE_BYTE_COUNT)
+        {
+            return false;
+        }
+    }
+    else
     {
         return false;
     }
@@ -269,16 +275,20 @@ fn bool copy_the_file_into_the_response(File* photo_file, HttpResponse* response
     char[STATIC_READ_BLOCK_BYTE_COUNT] read_block_bytes;
     while (true)
     {
-        sz? read_byte_count_option = photo_file.read(read_block_bytes[..]);
-        if (!@ok(read_byte_count_option))
+        sz read_byte_count;
+        if (try count = photo_file.read(read_block_bytes[..]))
+        {
+            read_byte_count = count;
+        }
+        else
         {
             return false;
         }
-        if (read_byte_count_option!! == 0)
+        if (read_byte_count == 0)
         {
             return true;
         }
-        if (!seam.append_the_body_bytes(response, (String)read_block_bytes[:read_byte_count_option!!]))
+        if (!seam.append_the_body_bytes(response, (String)read_block_bytes[:read_byte_count]))
         {
             return false;
         }
@@ -303,21 +313,27 @@ fn bool serve_the_static_file(StaticFiles* static_files, Request* request, HttpR
     {
         return false;
     }
-    String? photo_file_path_option = build_the_photo_file_path(static_files, request);
-    if (!@ok(photo_file_path_option))
+    String photo_file_path;
+    if (try path = build_the_photo_file_path(static_files, request))
+    {
+        photo_file_path = path;
+    }
+    else
     {
         write_the_photo_miss_response(response, seam);
         return false;
     }
-    String photo_file_path = photo_file_path_option!!;
     String served_encoding = "";
-    File? photo_file_option = open_the_best_variant(photo_file_path, get_the_header(request, "accept-encoding"), &served_encoding);
-    if (!@ok(photo_file_option))
+    File photo_file;
+    if (try opened = open_the_best_variant(photo_file_path, get_the_header(request, "accept-encoding"), &served_encoding))
+    {
+        photo_file = opened;
+    }
+    else
     {
         write_the_photo_miss_response(response, seam);
         return false;
     }
-    File photo_file = photo_file_option!!;
     bool was_copied = copy_the_file_into_the_response(&photo_file, response, seam);
     (void)photo_file.close();
     if (!was_copied)

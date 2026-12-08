@@ -145,7 +145,7 @@ fn void theNullRenderAnswersTheInternalError() @test
 		broken_seam.write_the_internal_error = &record_the_pagination_internal_error;
 		write_the_list_page_to_the_response(&scratch_response, "[]", false, 0, broken_seam);
 		assert(the_recorded_error_count_for_the_test == 1, "the nil envelope answers the internal error");
-		assert(@ok(the_recorded_error_reason_for_the_test) && the_recorded_error_reason_for_the_test!! == PAGINATION_INTERNAL_ERROR_REASON_TEXT, "the frozen internal-error reason");
+		assert((the_recorded_error_reason_for_the_test ?? "") == PAGINATION_INTERNAL_ERROR_REASON_TEXT, "the frozen internal-error reason");
 		assert(the_recorded_write_count_for_the_test == 0, "no ok write rides the refusal");
 	};
 }

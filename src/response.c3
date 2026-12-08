@@ -102,85 +102,145 @@ const CInt RESPONSE_SEND_FLAGS = env::LINUX ??? 0x4000 : 0;
 
 const int RESPONSE_MAXIMUM_HEADER_COUNT = 64;
 
-const int[29] STATUS_LINE_NUMBERS  = {
-	200,
-	201,
-	202,
-	204,
-	206,
-	301,
-	302,
-	304,
-	307,
-	308,
-	400,
-	401,
-	403,
-	404,
-	405,
-	406,
-	408,
-	409,
-	410,
-	413,
-	415,
-	422,
-	429,
-	431,
-	500,
-	501,
-	502,
-	503,
-	504,
-};
-const String[29] STATUS_LINE_TEXTS = {
-	"HTTP/1.1 200 OK\r\n",
-	"HTTP/1.1 201 Created\r\n",
-	"HTTP/1.1 202 Accepted\r\n",
-	"HTTP/1.1 204 No Content\r\n",
-	"HTTP/1.1 206 Partial Content\r\n",
-	"HTTP/1.1 301 Moved Permanently\r\n",
-	"HTTP/1.1 302 Found\r\n",
-	"HTTP/1.1 304 Not Modified\r\n",
-	"HTTP/1.1 307 Temporary Redirect\r\n",
-	"HTTP/1.1 308 Permanent Redirect\r\n",
-	"HTTP/1.1 400 Bad Request\r\n",
-	"HTTP/1.1 401 Unauthorized\r\n",
-	"HTTP/1.1 403 Forbidden\r\n",
-	"HTTP/1.1 404 Not Found\r\n",
-	"HTTP/1.1 405 Method Not Allowed\r\n",
-	"HTTP/1.1 406 Not Acceptable\r\n",
-	"HTTP/1.1 408 Request Timeout\r\n",
-	"HTTP/1.1 409 Conflict\r\n",
-	"HTTP/1.1 410 Gone\r\n",
-	"HTTP/1.1 413 Payload Too Large\r\n",
-	"HTTP/1.1 415 Unsupported Media Type\r\n",
-	"HTTP/1.1 422 Unprocessable Entity\r\n",
-	"HTTP/1.1 429 Too Many Requests\r\n",
-	"HTTP/1.1 431 Request Header Fields Too Large\r\n",
-	"HTTP/1.1 500 Internal Server Error\r\n",
-	"HTTP/1.1 501 Not Implemented\r\n",
-	"HTTP/1.1 502 Bad Gateway\r\n",
-	"HTTP/1.1 503 Service Unavailable\r\n",
-	"HTTP/1.1 504 Gateway Timeout\r\n",
-};
+enum PrebuiltStatusLine : int
+{
+	OK,
+	CREATED,
+	ACCEPTED,
+	NO_CONTENT,
+	PARTIAL_CONTENT,
+	MOVED_PERMANENTLY,
+	FOUND,
+	NOT_MODIFIED,
+	TEMPORARY_REDIRECT,
+	PERMANENT_REDIRECT,
+	BAD_REQUEST,
+	UNAUTHORIZED,
+	FORBIDDEN,
+	NOT_FOUND,
+	METHOD_NOT_ALLOWED,
+	NOT_ACCEPTABLE,
+	REQUEST_TIMEOUT,
+	CONFLICT,
+	GONE,
+	PAYLOAD_TOO_LARGE,
+	UNSUPPORTED_MEDIA_TYPE,
+	UNPROCESSABLE_ENTITY,
+	TOO_MANY_REQUESTS,
+	REQUEST_HEADER_FIELDS_TOO_LARGE,
+	INTERNAL_SERVER_ERROR,
+	NOT_IMPLEMENTED,
+	BAD_GATEWAY,
+	SERVICE_UNAVAILABLE,
+	GATEWAY_TIMEOUT,
+}
+
+fn int PrebuiltStatusLine.status_code(self)
+{
+	switch (self)
+	{
+		case OK: return 200;
+		case CREATED: return 201;
+		case ACCEPTED: return 202;
+		case NO_CONTENT: return 204;
+		case PARTIAL_CONTENT: return 206;
+		case MOVED_PERMANENTLY: return 301;
+		case FOUND: return 302;
+		case NOT_MODIFIED: return 304;
+		case TEMPORARY_REDIRECT: return 307;
+		case PERMANENT_REDIRECT: return 308;
+		case BAD_REQUEST: return 400;
+		case UNAUTHORIZED: return 401;
+		case FORBIDDEN: return 403;
+		case NOT_FOUND: return 404;
+		case METHOD_NOT_ALLOWED: return 405;
+		case NOT_ACCEPTABLE: return 406;
+		case REQUEST_TIMEOUT: return 408;
+		case CONFLICT: return 409;
+		case GONE: return 410;
+		case PAYLOAD_TOO_LARGE: return 413;
+		case UNSUPPORTED_MEDIA_TYPE: return 415;
+		case UNPROCESSABLE_ENTITY: return 422;
+		case TOO_MANY_REQUESTS: return 429;
+		case REQUEST_HEADER_FIELDS_TOO_LARGE: return 431;
+		case INTERNAL_SERVER_ERROR: return 500;
+		case NOT_IMPLEMENTED: return 501;
+		case BAD_GATEWAY: return 502;
+		case SERVICE_UNAVAILABLE: return 503;
+		case GATEWAY_TIMEOUT: return 504;
+	}
+}
+
+fn String PrebuiltStatusLine.status_line(self)
+{
+	switch (self)
+	{
+		case OK: return "HTTP/1.1 200 OK\r\n";
+		case CREATED: return "HTTP/1.1 201 Created\r\n";
+		case ACCEPTED: return "HTTP/1.1 202 Accepted\r\n";
+		case NO_CONTENT: return "HTTP/1.1 204 No Content\r\n";
+		case PARTIAL_CONTENT: return "HTTP/1.1 206 Partial Content\r\n";
+		case MOVED_PERMANENTLY: return "HTTP/1.1 301 Moved Permanently\r\n";
+		case FOUND: return "HTTP/1.1 302 Found\r\n";
+		case NOT_MODIFIED: return "HTTP/1.1 304 Not Modified\r\n";
+		case TEMPORARY_REDIRECT: return "HTTP/1.1 307 Temporary Redirect\r\n";
+		case PERMANENT_REDIRECT: return "HTTP/1.1 308 Permanent Redirect\r\n";
+		case BAD_REQUEST: return "HTTP/1.1 400 Bad Request\r\n";
+		case UNAUTHORIZED: return "HTTP/1.1 401 Unauthorized\r\n";
+		case FORBIDDEN: return "HTTP/1.1 403 Forbidden\r\n";
+		case NOT_FOUND: return "HTTP/1.1 404 Not Found\r\n";
+		case METHOD_NOT_ALLOWED: return "HTTP/1.1 405 Method Not Allowed\r\n";
+		case NOT_ACCEPTABLE: return "HTTP/1.1 406 Not Acceptable\r\n";
+		case REQUEST_TIMEOUT: return "HTTP/1.1 408 Request Timeout\r\n";
+		case CONFLICT: return "HTTP/1.1 409 Conflict\r\n";
+		case GONE: return "HTTP/1.1 410 Gone\r\n";
+		case PAYLOAD_TOO_LARGE: return "HTTP/1.1 413 Payload Too Large\r\n";
+		case UNSUPPORTED_MEDIA_TYPE: return "HTTP/1.1 415 Unsupported Media Type\r\n";
+		case UNPROCESSABLE_ENTITY: return "HTTP/1.1 422 Unprocessable Entity\r\n";
+		case TOO_MANY_REQUESTS: return "HTTP/1.1 429 Too Many Requests\r\n";
+		case REQUEST_HEADER_FIELDS_TOO_LARGE: return "HTTP/1.1 431 Request Header Fields Too Large\r\n";
+		case INTERNAL_SERVER_ERROR: return "HTTP/1.1 500 Internal Server Error\r\n";
+		case NOT_IMPLEMENTED: return "HTTP/1.1 501 Not Implemented\r\n";
+		case BAD_GATEWAY: return "HTTP/1.1 502 Bad Gateway\r\n";
+		case SERVICE_UNAVAILABLE: return "HTTP/1.1 503 Service Unavailable\r\n";
+		case GATEWAY_TIMEOUT: return "HTTP/1.1 504 Gateway Timeout\r\n";
+	}
+}
 
 const String RESPONSE_REFUSAL_HEAD_TEXT = "HTTP/1.1 500 Internal Server Error\r\ncontent-length: 0\r\n\r\n";
 
-const String[5] SECURITY_HEADER_NAME_TEXTS          = {
-	"permissions-policy",
-	"referrer-policy",
-	"content-security-policy",
-	"x-frame-options",
-	"x-content-type-options",
-};
-const String[5] SECURITY_HEADER_RESPONSE_LINE_TEXTS = {
-	"permissions-policy: geolocation=(), microphone=(), camera=()\r\n",
-	"referrer-policy: strict-origin-when-cross-origin\r\n",
-	"content-security-policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\n",
-	"x-frame-options: DENY\r\n",
-	"x-content-type-options: nosniff\r\n",
-};
+enum SecurityHeader : int
+{
+	PERMISSIONS_POLICY,
+	REFERRER_POLICY,
+	CONTENT_SECURITY_POLICY,
+	X_FRAME_OPTIONS,
+	X_CONTENT_TYPE_OPTIONS,
+}
+
+fn String SecurityHeader.name(self)
+{
+	switch (self)
+	{
+		case PERMISSIONS_POLICY: return "permissions-policy";
+		case REFERRER_POLICY: return "referrer-policy";
+		case CONTENT_SECURITY_POLICY: return "content-security-policy";
+		case X_FRAME_OPTIONS: return "x-frame-options";
+		case X_CONTENT_TYPE_OPTIONS: return "x-content-type-options";
+	}
+}
+
+fn String SecurityHeader.line(self)
+{
+	switch (self)
+	{
+		case PERMISSIONS_POLICY: return "permissions-policy: geolocation=(), microphone=(), camera=()\r\n";
+		case REFERRER_POLICY: return "referrer-policy: strict-origin-when-cross-origin\r\n";
+		case CONTENT_SECURITY_POLICY: return "content-security-policy: default-src 'none'; frame-ancestors 'none'; base-uri 'none'\r\n";
+		case X_FRAME_OPTIONS: return "x-frame-options: DENY\r\n";
+		case X_CONTENT_TYPE_OPTIONS: return "x-content-type-options: nosniff\r\n";
+	}
+}
 
 const AsciiCharset RESPONSE_OWS_SET = ascii::@create_set(" \t");
 
@@ -370,7 +430,7 @@ fn void write_the_plain_json_to_the_response(HttpResponse* response, int status,
 
 fn String create_the_ok_envelope(String result_json)
 {
-	return create_the_envelope_with_markers(result_json, false, 0, 1)!!;
+	return create_the_envelope_with_markers(result_json, false, 0, 1) ?? "";
 }
 
 
@@ -583,17 +643,21 @@ fn bool check_if_the_accepted_encoding_wants_brotli(String accepted_encoding) @p
 				continue;
 			}
 			String trimmed_parameter = parameter.trim_charset(RESPONSE_OWS_SET);
-			sz? equals_index         = trimmed_parameter.index_of_char('=');
-			if (!@ok(equals_index))
+			sz equals_index;
+			if (try idx = trimmed_parameter.index_of_char('='))
+			{
+				equals_index = idx;
+			}
+			else
 			{
 				continue;
 			}
-			String quality_key = trimmed_parameter[:equals_index!!].trim_charset(RESPONSE_OWS_SET);
+			String quality_key = trimmed_parameter[:equals_index].trim_charset(RESPONSE_OWS_SET);
 			if (quality_key.len != 1 || (quality_key[0] != 'q' && quality_key[0] != 'Q'))
 			{
 				continue;
 			}
-			String quality_parameter   = trimmed_parameter[equals_index!! + 1..].trim_charset(RESPONSE_OWS_SET);
+			String quality_parameter   = trimmed_parameter[equals_index + 1..].trim_charset(RESPONSE_OWS_SET);
 			double parsed_quality_value = 0.0;
 			if (read_the_quality_value(quality_parameter, &parsed_quality_value))
 			{
@@ -707,23 +771,23 @@ fn void stamp_the_security_headers_onto_the_head(DString* head_buffer, HttpRespo
 	{
 		head_buffer.append(RESPONSE_LINE_STRICT_TRANSPORT_SECURITY);
 	}
-	foreach (int header_index, String security_header_name : SECURITY_HEADER_NAME_TEXTS)
+	foreach (header : SecurityHeader::values)
 	{
-		if (find_the_response_header_index(response, security_header_name) >= 0)
+		if (find_the_response_header_index(response, header.name()) >= 0)
 		{
 			continue;
 		}
-		head_buffer.append(SECURITY_HEADER_RESPONSE_LINE_TEXTS[header_index]);
+		head_buffer.append(header.line());
 	}
 }
 
 fn String get_the_prebuilt_status_line(int status) @private
 {
-	foreach (int status_line_index, int table_status_number : STATUS_LINE_NUMBERS)
+	foreach (entry : PrebuiltStatusLine::values)
 	{
-		if (table_status_number == status)
+		if (entry.status_code() == status)
 		{
-			return STATUS_LINE_TEXTS[status_line_index];
+			return entry.status_line();
 		}
 	}
 	return "";

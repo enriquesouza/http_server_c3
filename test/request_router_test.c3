@@ -154,8 +154,7 @@ fn void parsesWholeNumbersStrictly() @test
 	{
 		Request good_request;
 		fill_the_query_request(&good_request, "limit=5");
-		long? good_number = query{long}(&good_request, "limit");
-		assert(@ok(good_number) && good_number!! == 5, "5 parses");
+		assert((query{long}(&good_request, "limit") ?? -1) == 5, "5 parses");
 
 		Request garbage_request;
 		fill_the_query_request(&garbage_request, "limit=5x");
@@ -174,7 +173,7 @@ fn void parsesWholeNumbersStrictly() @test
 
 		Request text_request;
 		fill_the_query_request(&text_request, "limit=5");
-		assert(query{String}(&text_request, "limit")!! == "5", "the raw text rides through the String door");
+		assert((query{String}(&text_request, "limit") ?? "") == "5", "the raw text rides through the String door");
 	};
 }
 

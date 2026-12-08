@@ -271,12 +271,8 @@ fn Object*? parse_the_json_body_document(String body_text) @private
 		return JSON_BODY_REFUSED~;
 	}
 	json::max_depth = (int)(EXTRACTOR_JSON_MAXIMUM_NESTING_DEPTH + 1);
-	Object*? parsed_document = json::parse(tmem, body_text, JsonFlavor.JSON);
-	if (@catch(parsed_document))
-	{
-		return JSON_BODY_REFUSED~;
-	}
-	if (!parsed_document!!.is_map())
+	Object* parsed_document = json::parse(tmem, body_text, JsonFlavor.JSON) ?? JSON_BODY_REFUSED~!;
+	if (!parsed_document.is_map())
 	{
 		return JSON_BODY_REFUSED~;
 	}

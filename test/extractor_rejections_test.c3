@@ -63,21 +63,36 @@ fn void namesTheFirstMissingFieldInOrder() @test
 		HttpResponse scratch_response = {};
 		String[3] required_field_texts = { "check_in_date", "listing_id", "client_id" };
 
-		Object*? body_document = parse_the_json_body_document("{\"a\":1}");
-		assert(@ok(body_document), "the body parses");
-		assert(check_and_write_the_first_missing_body_field_rejection(body_document!!, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		if (try body_document = parse_the_json_body_document("{\"a\":1}"))
+		{
+			assert(check_and_write_the_first_missing_body_field_rejection(body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		}
+		else
+		{
+			assert(false, "the body parses");
+		}
 		assert(the_recorded_rejection_text_for_the_test.contains("missing field `check_in_date`"), "the first missing field in order");
 
 		reset_the_extractor_recording();
-		Object*? null_body_document = parse_the_json_body_document("{\"check_in_date\":null}");
-		assert(@ok(null_body_document), "the null-body parses");
-		assert(check_and_write_the_first_missing_body_field_rejection(null_body_document!!, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		if (try null_body_document = parse_the_json_body_document("{\"check_in_date\":null}"))
+		{
+			assert(check_and_write_the_first_missing_body_field_rejection(null_body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		}
+		else
+		{
+			assert(false, "the null-body parses");
+		}
 		assert(the_recorded_rejection_text_for_the_test.contains("missing field `listing_id`"), "null steps to the next absent");
 
 		reset_the_extractor_recording();
-		Object*? full_body_document = parse_the_json_body_document("{\"check_in_date\":1,\"listing_id\":2,\"client_id\":3}");
-		assert(@ok(full_body_document), "the full body parses");
-		assert(!check_and_write_the_first_missing_body_field_rejection(full_body_document!!, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
+		if (try full_body_document = parse_the_json_body_document("{\"check_in_date\":1,\"listing_id\":2,\"client_id\":3}"))
+		{
+			assert(!check_and_write_the_first_missing_body_field_rejection(full_body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
+		}
+		else
+		{
+			assert(false, "the full body parses");
+		}
 		assert(the_recorded_rejection_status_for_the_test == 0, "no status rode the passing walk");
 	};
 }

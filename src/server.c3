@@ -110,7 +110,14 @@ fn sz read_the_socket_bytes(void* source_context, char[] destination, long maxim
         read_polls[0].socket = socket.sock;
         read_polls[0].events = PollSubscribe.ANY_READ;
         ulong? ready_count = net::poll(read_polls[..], (Duration)maximum_wait_milliseconds * time::MS);
-        if (!@ok(ready_count))
+        if (try ready = ready_count)
+        {
+            if (ready == 0)
+            {
+                return (sz)-2;
+            }
+        }
+        else
         {
             if (@catch(ready_count) == io::INTERRUPTED)
             {
@@ -118,20 +125,16 @@ fn sz read_the_socket_bytes(void* source_context, char[] destination, long maxim
             }
             return (sz)-1;
         }
-        if (ready_count!! == 0)
-        {
-            return (sz)-2;
-        }
         sz? received_byte_count = socket.read(destination);
-        if (!@ok(received_byte_count))
+        if (try received = received_byte_count)
         {
-            if (@catch(received_byte_count) == io::INTERRUPTED)
-            {
-                continue;
-            }
-            return (sz)-1;
+            return received;
         }
-        return received_byte_count!!;
+        if (@catch(received_byte_count) == io::INTERRUPTED)
+        {
+            continue;
+        }
+        return (sz)-1;
     }
 }
 
@@ -366,10 +369,9 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
 fn void serve_the_connection(Server* server, TcpSocket* socket) @private
 {
     String peer_address = "";
-    InetAddress? peer_address_maybe = socket.peer_address();
-    if (@ok(peer_address_maybe))
+    if (try peer_addr = socket.peer_address())
     {
-        peer_address = peer_address_maybe!!.to_tstring();
+        peer_address = peer_addr.to_tstring();
     }
     RequestReader* reader = create_the_request_reader(socket, &read_the_socket_bytes, &write_the_socket_bytes);
     if (reader == null)
@@ -442,17 +444,26 @@ fn void run_the_accept_loop(void* context) @private
         Poll[1] listen_polls;
         listen_polls[0].socket = server.listen_socket.sock;
         listen_polls[0].events = PollSubscribe.ANY_READ;
-        ulong? ready_count = net::poll(listen_polls[..], (Duration)SERVER_ACCEPT_POLL_MILLISECONDS * time::MS);
-        if (!@ok(ready_count) || ready_count!! == 0)
+        if (try ready = net::poll(listen_polls[..], (Duration)SERVER_ACCEPT_POLL_MILLISECONDS * time::MS))
+        {
+            if (ready == 0)
+            {
+                continue;
+            }
+        }
+        else
         {
             continue;
         }
-        TcpSocket? accepted_socket = tcp::accept(&server.listen_socket);
-        if (!@ok(accepted_socket))
+        TcpSocket accepted;
+        if (try accepted_socket = tcp::accept(&server.listen_socket))
+        {
+            accepted = accepted_socket;
+        }
+        else
         {
             continue;
         }
-        TcpSocket accepted = accepted_socket!!;
         set_the_accepted_socket_options(&accepted);
         if (server.stop_is_requested.load())
         {
@@ -514,42 +525,51 @@ fn String? read_the_bind_host_and_port(String bind, int* out_port_number) @priva
     String port = bind;
     if (bind.starts_with("["))
     {
-        sz? closing_bracket_index = bind.index_of_char(']');
-        if (!@ok(closing_bracket_index) || closing_bracket_index!! < 2)
+        if (try closing_bracket_index = bind.index_of_char(']'))
+        {
+            if (closing_bracket_index < 2)
+            {
+                return SERVER_BIND_REFUSED~;
+            }
+            host = bind[1:closing_bracket_index - 1];
+            port = bind[closing_bracket_index + 1..];
+        }
+        else
         {
             return SERVER_BIND_REFUSED~;
         }
-        host = bind[1:closing_bracket_index!! - 1];
-        port = bind[closing_bracket_index!! + 1..];
     }
     else
     {
-        sz? last_colon_index = bind.rindex_of_char(':');
-        if (@ok(last_colon_index))
+        if (try last_colon_index = bind.rindex_of_char(':'))
         {
-            host = bind[:last_colon_index!!];
-            port = bind[last_colon_index!! + 1..];
+            host = bind[:last_colon_index];
+            port = bind[last_colon_index + 1..];
         }
     }
-    long? parsed_port_number = read_the_whole_number_from_the_text_span(port);
-    if (!@ok(parsed_port_number) || parsed_port_number!! < 0 || parsed_port_number!! > 65535)
+    if (try parsed_port_number = read_the_whole_number_from_the_text_span(port))
     {
-        return SERVER_BIND_REFUSED~;
+        if (parsed_port_number < 0 || parsed_port_number > 65535)
+        {
+            return SERVER_BIND_REFUSED~;
+        }
+        *out_port_number = (int)parsed_port_number;
+        return host;
     }
-    *out_port_number = (int)parsed_port_number!!;
-    return host;
+    return SERVER_BIND_REFUSED~;
 }
 
 fn int read_the_server_worker_count(ServerConfiguration* configuration) @private
 {
     int configured_worker_count = configuration != null && configuration.worker_count >= WORKER_COUNT_MINIMUM ? configuration.worker_count : WORKER_COUNT_DEFAULT;
-    String? environment_value = env::tget_var(WORKER_COUNT_ENVIRONMENT_NAME);
-    if (@ok(environment_value))
+    if (try environment_value = env::tget_var(WORKER_COUNT_ENVIRONMENT_NAME))
     {
-        long? parsed_worker_count = read_the_whole_number_from_the_text_span(environment_value!!);
-        if (@ok(parsed_worker_count) && parsed_worker_count!! >= WORKER_COUNT_MINIMUM)
+        if (try parsed_worker_count = read_the_whole_number_from_the_text_span(environment_value))
         {
-            configured_worker_count = (int)parsed_worker_count!!;
+            if (parsed_worker_count >= WORKER_COUNT_MINIMUM)
+            {
+                configured_worker_count = (int)parsed_worker_count;
+            }
         }
     }
     if (configured_worker_count < WORKER_COUNT_MINIMUM)
@@ -570,20 +590,28 @@ fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState
         return null;
     }
     int port_number = 0;
-    String? bind_host = read_the_bind_host_and_port(configuration.bind, &port_number);
-    if (!@ok(bind_host))
+    String bind_host;
+    if (try parsed_host = read_the_bind_host_and_port(configuration.bind, &port_number))
+    {
+        bind_host = parsed_host;
+    }
+    else
     {
         io::eprintn("the server could not bind the configured address");
         return null;
     }
-    TcpServerSocket? listen_socket = tcp::listen(bind_host!!, port_number, SERVER_LISTEN_BACKLOG, SocketOption.REUSEADDR);
-    if (!@ok(listen_socket))
+    TcpServerSocket listen_socket;
+    if (try opened_socket = tcp::listen(bind_host, port_number, SERVER_LISTEN_BACKLOG, SocketOption.REUSEADDR))
+    {
+        listen_socket = opened_socket;
+    }
+    else
     {
         io::eprintn("the server could not bind the configured address");
         return null;
     }
     Server* server = mem::new(Server);
-    server.listen_socket = listen_socket!!;
+    server.listen_socket = listen_socket;
     server.is_development = configuration.is_development;
     server.access_log_enabled = configuration.access_log_enabled;
     server.application_state = application_state;

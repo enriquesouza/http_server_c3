@@ -258,29 +258,30 @@ fn long read_the_header_section(RequestReader* reader) @private
 	arm_the_read_phase(reader, REQUEST_HEADER_DEADLINE_MILLISECONDS);
 	while (true)
 	{
-		sz? section_end_index = ((String)reader.pending_buffer.array_view()).index_of("\r\n\r\n");
-		if (@ok(section_end_index))
+		sz section_end_index;
+		if (try found_section_end = ((String)reader.pending_buffer.array_view()).index_of("\r\n\r\n"))
 		{
-			sz? request_line_end_index = ((String)reader.pending_buffer.array_view()).index_of_char_from(
+			sz request_line_end_index;
+			if (try found_request_line_end = ((String)reader.pending_buffer.array_view()).index_of_char_from(
 				'\r',
 				reader.consumed_byte_count
-			);
-			if (@ok(
-				request_line_end_index
-			) && (request_line_end_index!! - reader.consumed_byte_count) > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
+			))
 			{
-				reader.last_refusal_kind = RequestRefusalKind.REQUEST_LINE_TOO_LONG;
-				disarm_the_read_phase(reader);
-				return -3;
+				if ((found_request_line_end - reader.consumed_byte_count) > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
+				{
+					reader.last_refusal_kind = RequestRefusalKind.REQUEST_LINE_TOO_LONG;
+					disarm_the_read_phase(reader);
+					return -3;
+				}
 			}
-			if ((section_end_index!! - reader.consumed_byte_count) > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
+			if ((found_section_end - reader.consumed_byte_count) > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
 			{
 				reader.last_refusal_kind = RequestRefusalKind.HEADER_SECTION_TOO_LARGE;
 				disarm_the_read_phase(reader);
 				return -4;
 			}
 			disarm_the_read_phase(reader);
-			return (long)section_end_index!!;
+			return (long)found_section_end;
 		}
 		sz stored_byte_count = (sz)reader.pending_buffer.len();
 		if (stored_byte_count - reader.consumed_byte_count > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
@@ -343,22 +344,34 @@ fn String copy_the_head_into_the_pool(String section_bytes) @private
 
 fn bool parse_the_request_line(Request* request, String request_line) @private
 {
-	sz? first_space_index = request_line.index_of_char(' ');
-	if (!@ok(first_space_index) || first_space_index!! == 0)
+	sz first_space_index;
+	if (try found_first_space = request_line.index_of_char(' '))
+	{
+		if (found_first_space == 0)
+		{
+			return false;
+		}
+		first_space_index = found_first_space;
+	}
+	else
 	{
 		return false;
 	}
-	sz? second_space_index = request_line.index_of_char_from(' ', first_space_index!! + 1);
-	if (!@ok(second_space_index))
+	sz second_space_index;
+	if (try found_second_space = request_line.index_of_char_from(' ', first_space_index + 1))
+	{
+		second_space_index = found_second_space;
+	}
+	else
 	{
 		return false;
 	}
-	String version = request_line[second_space_index!! + 1..];
+	String version = request_line[second_space_index + 1..];
 	if (version != "HTTP/1.0" && version != "HTTP/1.1")
 	{
 		return false;
 	}
-	request.method = request_line[:first_space_index!!];
+	request.method = request_line[:first_space_index];
 	request.http_version = version;
 	return true;
 }
@@ -373,15 +386,18 @@ fn int split_the_path_into_segments(String path, String[] segments) @private
 	}
 	while (segment_cursor < path.len && segment_count < segments.len)
 	{
-		sz? next_slash_index = path.index_of_char_from('/', segment_cursor);
-		sz segment_end_index = @ok(next_slash_index) ? next_slash_index!! : path.len;
+		sz segment_end_index = path.len;
+		if (try next_slash_index = path.index_of_char_from('/', segment_cursor))
+		{
+			segment_end_index = next_slash_index;
+		}
 		segments[segment_count] = path[segment_cursor:segment_end_index - segment_cursor];
 		segment_count = segment_count + 1;
-		if (!@ok(next_slash_index))
+		if (segment_end_index == path.len)
 		{
 			return segment_count;
 		}
-		segment_cursor = next_slash_index!! + 1;
+		segment_cursor = segment_end_index + 1;
 		if (segment_cursor == path.len && segment_count < segments.len)
 		{
 			segments[segment_count] = path[segment_cursor:0];
@@ -398,16 +414,15 @@ fn bool parse_the_request_target(Request* request, String target)
 	{
 		return false;
 	}
-	sz? query_mark_index = target.index_of_char('?');
-	if (!@ok(query_mark_index))
+	if (try query_mark_index = target.index_of_char('?'))
 	{
-		request.target_path = target;
-		request.query_string = "";
+		request.target_path = target[:query_mark_index];
+		request.query_string = target[query_mark_index + 1..];
 	}
 	else
 	{
-		request.target_path = target[:query_mark_index!!];
-		request.query_string = target[query_mark_index!! + 1..];
+		request.target_path = target;
+		request.query_string = "";
 	}
 	request.path_part_count = split_the_path_into_segments(request.target_path, request.path_parts[0..]);
 	return true;
@@ -461,8 +476,7 @@ fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block,
 			line_start = line_start + 1;
 			continue;
 		}
-		sz? line_end_index = head.index_of_char_from('\r', line_start);
-		sz line_end       = @ok(line_end_index) ? line_end_index!! : head.len;
+		sz line_end       = head.index_of_char_from('\r', line_start) ?? head.len;
 		if (line_end == line_start)
 		{
 			return false;
@@ -471,16 +485,24 @@ fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block,
 		{
 			return false;
 		}
-		sz? colon_index = head.index_of_char_from(':', line_start);
-		if (!@ok(colon_index) || colon_index!! >= line_end)
+		sz colon_index;
+		if (try found_colon = head.index_of_char_from(':', line_start))
+		{
+			if (found_colon >= line_end)
+			{
+				return false;
+			}
+			colon_index = found_colon;
+		}
+		else
 		{
 			return false;
 		}
 		if (!append_the_header(
 			request,
 			header_pair_block,
-			head[line_start:colon_index!! - line_start],
-			head[colon_index!! + 1:line_end - colon_index!! - 1]
+			head[line_start:colon_index - line_start],
+			head[colon_index + 1:line_end - colon_index - 1]
 		))
 		{
 			return false;
@@ -527,20 +549,31 @@ fn bool parse_the_head_of_the_request(RequestReader* reader, Request* request, s
 		return false;
 	}
 	String head                  = copy_the_head_into_the_pool(section_bytes);
-	sz? maybe_request_line_end_index = head.index_of_char('\r');
-	sz request_line_end_index       = @ok(maybe_request_line_end_index) ? maybe_request_line_end_index!! : head.len;
+	sz request_line_end_index       = head.index_of_char('\r') ?? head.len;
 	String request_line           = head[:request_line_end_index];
 	if (!parse_the_request_line(request, request_line))
 	{
 		return false;
 	}
-	sz? first_space_index = request_line.index_of_char(' ');
-	sz? last_space_index  = request_line.rindex_of_char(' ');
-	if (!@ok(first_space_index) || !@ok(last_space_index))
+	sz first_space_index;
+	sz last_space_index;
+	if (try found_first = request_line.index_of_char(' '))
+	{
+		first_space_index = found_first;
+	}
+	else
 	{
 		return false;
 	}
-	if (!parse_the_request_target(request, request_line[first_space_index!! + 1..last_space_index!! - 1]))
+	if (try found_last = request_line.rindex_of_char(' '))
+	{
+		last_space_index = found_last;
+	}
+	else
+	{
+		return false;
+	}
+	if (!parse_the_request_target(request, request_line[first_space_index + 1..last_space_index - 1]))
 	{
 		return false;
 	}
@@ -607,13 +640,15 @@ fn String get_the_content_type(Request* request)
 
 macro void @read_the_json_body(#request, #response, #body, #refusal_text = EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT)
 {
-	var body_maybe = json_c3::from_json{$Typefrom($Typeof(#body))}(get_the_body(#request));
-	if (@catch(body_maybe))
+	if (try parsed_body = json_c3::from_json{$Typefrom($Typeof(#body))}(get_the_body(#request)))
+	{
+		#body = parsed_body;
+	}
+	else
 	{
 		write_the_invalid_error_to_the_response(#response, #refusal_text);
 		return;
 	}
-	#body = body_maybe!!;
 }
 
 fn bool read_the_json_body(Request* request, HttpResponse* response, Value* out_body)<Value>
@@ -628,14 +663,13 @@ fn bool read_the_json_body_with_the_refusal(
 	Value* out_body
 )<Value>
 {
-	Value? body_maybe = json_c3::from_json{Value}(get_the_body(request));
-	if (@catch(body_maybe))
+	if (try parsed_body = json_c3::from_json{Value}(get_the_body(request)))
 	{
-		write_the_invalid_error_to_the_response(response, refusal_text);
-		return false;
+		*out_body = parsed_body;
+		return true;
 	}
-	*out_body = body_maybe!!;
-	return true;
+	write_the_invalid_error_to_the_response(response, refusal_text);
+	return false;
 }
 
 fn bool has_json_content_type(Request* request)
@@ -658,12 +692,7 @@ fn long parse_the_content_length(String content_length_value) @private
 			return -1;
 		}
 	}
-	long? parsed_length = read_the_whole_number_from_the_text_span(content_length_value);
-	if (!@ok(parsed_length))
-	{
-		return -1;
-	}
-	return parsed_length!!;
+	return read_the_whole_number_from_the_text_span(content_length_value) ?? -1;
 }
 
 fn long parse_the_chunk_size(String chunk_size_line) @private
@@ -689,14 +718,13 @@ fn long read_the_line_end(RequestReader* reader, sz start_index, sz line_start_i
 	while (true)
 	{
 		String stored_bytes = (String)reader.pending_buffer.array_view();
-		sz? line_end_index   = stored_bytes.index_of_char_from('\r', scan_index);
-		if (@ok(line_end_index))
+		if (try line_end_index = stored_bytes.index_of_char_from('\r', scan_index))
 		{
-			if (line_end_index!! - line_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
+			if (line_end_index - line_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 			{
 				return -1;
 			}
-			return (long)line_end_index!!;
+			return (long)line_end_index;
 		}
 		if (stored_bytes.len - line_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 		{
@@ -994,16 +1022,12 @@ fn long? read_the_whole_number_from_the_text_span(String text) @private
 		return REQUEST_ABSENT~;
 	}
 	ulong maximum_value = is_negative ? 9223372036854775808UL : 9223372036854775807UL;
-	ulong? accumulated = read_the_digits_from_the_span(text[first_digit_index..], maximum_value);
-	if (!@ok(accumulated))
-	{
-		return REQUEST_ABSENT~;
-	}
+	ulong accumulated = read_the_digits_from_the_span(text[first_digit_index..], maximum_value) ?? REQUEST_ABSENT~!;
 	if (is_negative)
 	{
-		return accumulated!! == 9223372036854775808UL ? THE_INT64_MINIMUM : -(long)accumulated!!;
+		return accumulated == 9223372036854775808UL ? THE_INT64_MINIMUM : -(long)accumulated;
 	}
-	return (long)accumulated!!;
+	return (long)accumulated;
 }
 
 fn long get_the_hex_digit_value(char digit_byte) @private
@@ -1094,11 +1118,17 @@ fn void fill_the_decoded_query_pair_list_once(Request* request) @private
 	sz pair_cursor               = 0;
 	while (pair_cursor < raw_query.len)
 	{
-		sz? ampersand_index  = raw_query.index_of_char_from('&', pair_cursor);
-		sz pair_end_index     = @ok(ampersand_index) ? ampersand_index!! : raw_query.len;
-		sz? equals_index     = raw_query.index_of_char_from('=', pair_cursor);
-		bool carries_value   = @ok(equals_index) && equals_index!! < pair_end_index;
-		sz name_end_index     = carries_value ? equals_index!! : pair_end_index;
+		sz pair_end_index     = raw_query.index_of_char_from('&', pair_cursor) ?? raw_query.len;
+		bool carries_value   = false;
+		sz name_end_index     = pair_end_index;
+		if (try equals_index = raw_query.index_of_char_from('=', pair_cursor))
+		{
+			if (equals_index < pair_end_index)
+			{
+				carries_value = true;
+				name_end_index = equals_index;
+			}
+		}
 		String decoded_name  = decode_the_form_text_span(raw_query[pair_cursor:name_end_index - pair_cursor]);
 		String decoded_value = "";
 		if (carries_value)
@@ -1158,25 +1188,31 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 			return REQUEST_ABSENT~;
 		$else
 			$if Value == float:
-				float? parsed = raw.to_float();
-				if (@catch(parsed)) return REQUEST_ABSENT~;
-				return parsed!!;
+				if (try parsed = raw.to_float())
+				{
+					return parsed;
+				}
+				return REQUEST_ABSENT~;
 			$else
 				$if Value::kind == TypeKind.FLOAT:
-					double? parsed = raw.to_double();
-					if (@catch(parsed)) return REQUEST_ABSENT~;
-					return (Value)parsed!!;
+					if (try parsed = raw.to_double())
+					{
+						return (Value)parsed;
+					}
+					return REQUEST_ABSENT~;
 				$else
 					$if Value::kind == TypeKind.SIGNED_INT ||| Value::kind == TypeKind.UNSIGNED_INT:
 						return string::to_integer{Value}(raw);
 					$else
 						$if Value::kind == TypeKind.POINTER:
 							var $Inner = Value::inner;
-							$Inner? parsed_inner = convert_the_request_text{$Inner}(raw);
-							if (@catch(parsed_inner)) return REQUEST_ABSENT~;
-							$Inner* slot = mem::talloc($Inner);
-							*slot = parsed_inner!!;
-							return slot;
+							if (try parsed_inner = convert_the_request_text{$Inner}(raw))
+							{
+								$Inner* slot = mem::talloc($Inner);
+								*slot = parsed_inner;
+								return slot;
+							}
+							return REQUEST_ABSENT~;
 						$else
 							$error "unsupported query type";
 						$endif
@@ -1200,24 +1236,21 @@ macro Value? query(Request* request, String name) <Value>
 
 macro Value path(Request* request, String name) <Value>
 {
-	String? raw_maybe = find_the_route_value(request, name);
 	$if Value == String:
-		return @ok(raw_maybe) ? raw_maybe!! : "";
+		return find_the_route_value(request, name) ?? "";
 	$else
 		$if Value::kind == TypeKind.POINTER:
-			if (@catch(raw_maybe))
+			if (try raw = find_the_route_value(request, name))
 			{
-				return null;
+				var $Inner = Value::inner;
+				if (try parsed = convert_the_request_text{$Inner}(raw))
+				{
+					$Inner* slot = mem::talloc($Inner);
+					*slot = parsed;
+					return slot;
+				}
 			}
-			var $Inner = Value::inner;
-			$Inner? parsed = convert_the_request_text{$Inner}(raw_maybe!!);
-			if (@catch(parsed))
-			{
-				return null;
-			}
-			$Inner* slot = mem::talloc($Inner);
-			*slot = parsed!!;
-			return slot;
+			return null;
 		$else
 			$error "path supports String or pointer types";
 		$endif

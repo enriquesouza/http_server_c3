@@ -67,13 +67,12 @@ fn void dispose_the_router(Router* router)
 
 fn bool read_the_number_segment(String segment, long* out_number) @private
 {
-	long? parsed = read_the_whole_number_from_the_text_span(segment);
-	if (!@ok(parsed))
+	if (try parsed = read_the_whole_number_from_the_text_span(segment))
 	{
-		return false;
+		*out_number = parsed;
+		return true;
 	}
-	*out_number = parsed!!;
-	return true;
+	return false;
 }
 
 fn bool check_if_the_segment_matches(

@@ -77,13 +77,12 @@ fn String? create_the_administrator_list_envelope(
 
 fn String create_the_list_envelope_or_empty(String items_json, bool there_are_more_results, long count_total)
 {
-	String? envelope_maybe = create_the_list_envelope(
+	return create_the_list_envelope(
 		items_json,
 		there_are_more_results,
 		count_total,
 		&create_the_envelope_with_markers
-	);
-	return @ok(envelope_maybe) ? envelope_maybe!! : "";
+	) ?? "";
 }
 
 fn void write_the_rendered_envelope_to_the_response(
@@ -114,13 +113,12 @@ fn void write_the_list_page_to_the_response(
 	PaginationResponseSeam seam
 )
 {
-	String? envelope_option = create_the_list_envelope(items_json, there_are_more_results, count_total, seam.render_the_envelope);
-	if (!@ok(envelope_option))
+	if (try envelope = create_the_list_envelope(items_json, there_are_more_results, count_total, seam.render_the_envelope))
 	{
-		write_the_pagination_internal_error(response, seam);
+		write_the_rendered_envelope_to_the_response(response, envelope, seam);
 		return;
 	}
-	write_the_rendered_envelope_to_the_response(response, envelope_option!!, seam);
+	write_the_pagination_internal_error(response, seam);
 }
 
 fn void write_the_administrator_list_page_to_the_response(
@@ -131,29 +129,27 @@ fn void write_the_administrator_list_page_to_the_response(
 	PaginationResponseSeam seam
 )
 {
-	String? envelope_option = create_the_administrator_list_envelope(
+	if (try envelope = create_the_administrator_list_envelope(
 		items_json,
 		there_are_more_results,
 		count_total,
 		seam.render_the_envelope
-	);
-	if (!@ok(envelope_option))
+	))
 	{
-		write_the_pagination_internal_error(response, seam);
+		write_the_rendered_envelope_to_the_response(response, envelope, seam);
 		return;
 	}
-	write_the_rendered_envelope_to_the_response(response, envelope_option!!, seam);
+	write_the_pagination_internal_error(response, seam);
 }
 
 fn void write_the_administrator_empty_list_page_to_the_response(HttpResponse* response, PaginationResponseSeam seam)
 {
-	String? envelope_option = create_the_administrator_list_envelope("[]", false, 0, seam.render_the_envelope);
-	if (!@ok(envelope_option))
+	if (try envelope = create_the_administrator_list_envelope("[]", false, 0, seam.render_the_envelope))
 	{
-		write_the_pagination_internal_error(response, seam);
+		write_the_rendered_envelope_to_the_response(response, envelope, seam);
 		return;
 	}
-	write_the_rendered_envelope_to_the_response(response, envelope_option!!, seam);
+	write_the_pagination_internal_error(response, seam);
 }
 
 excuse { PAGINATION_ENVELOPE_REFUSED, }

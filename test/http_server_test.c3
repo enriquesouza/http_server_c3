@@ -38,7 +38,7 @@ fn void theQueryCollectionAnswersPresenceAndNumbers() @test
 		request.query_string = "lat=-16.87&limit=5";
 		assert(request.query.contains("lat"), "the present key answers");
 		assert(!request.query.contains("lng"), "the absent key refuses");
-		assert(request.query["limit"].to_long()!! == 5, "the whole number parses");
+		assert((request.query["limit"].to_long() ?? -1) == 5, "the whole number parses");
 		assert(path{String}(request, "missing") == "", "an absent route value answers empty");
 	};
 }

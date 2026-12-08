@@ -459,21 +459,26 @@ fn bool read_one_trusted_proxy_entry(String entry) @private
 {
     int prefix_bit_count = -1;
     String address_part = entry;
-    sz? slash_index = entry.index_of_char('/');
-    if (@ok(slash_index))
+    if (try slash_index = entry.index_of_char('/'))
     {
-        address_part = entry[:slash_index!!];
-        String prefix = entry[slash_index!! + 1..];
+        address_part = entry[:slash_index];
+        String prefix = entry[slash_index + 1..];
         if (prefix.len == 0)
         {
             return false;
         }
-        long? parsed_prefix_number = read_the_whole_number_from_the_text_span(prefix);
-        if (!@ok(parsed_prefix_number) || parsed_prefix_number!! < 0 || parsed_prefix_number!! > 128)
+        if (try parsed_prefix_number = read_the_whole_number_from_the_text_span(prefix))
+        {
+            if (parsed_prefix_number < 0 || parsed_prefix_number > 128)
+            {
+                return false;
+            }
+            prefix_bit_count = (int)parsed_prefix_number;
+        }
+        else
         {
             return false;
         }
-        prefix_bit_count = (int)parsed_prefix_number!!;
     }
     AddressKey proxy_key = {};
     if (!parse_the_address(address_part, &proxy_key))
@@ -620,7 +625,15 @@ fn bool admit_the_caller_to_the_table(PermitTable* permit_table, AddressKey* cal
         permit_table.bucket_table.set(bucket_key, fresh_bucket);
         bucket_option = permit_table.bucket_table.get_ref(bucket_key);
     }
-    PermitBucket* permit_bucket = bucket_option!!;
+    PermitBucket* permit_bucket;
+    if (try bucket = bucket_option)
+    {
+        permit_bucket = bucket;
+    }
+    else
+    {
+        return false;
+    }
     advance_the_bucket(permit_bucket, now_milliseconds);
     if (get_the_bucket_load(permit_bucket, now_milliseconds) >= (double)permit_table.permits_per_minute)
     {
@@ -664,10 +677,9 @@ fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
 {
     the_trusted_proxy_entry_count = 0;
     the_trusted_proxy_list_was_read = true;
-    String? proxy_list_option = env::tget_var(RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME);
-    if (@ok(proxy_list_option))
+    if (try proxy_list = env::tget_var(RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME))
     {
-        foreach (String entry : proxy_list_option!!.split(tmem, ","))
+        foreach (String entry : proxy_list.split(tmem, ","))
         {
             String trimmed_entry = entry.trim();
             if (trimmed_entry.len > 0)
@@ -732,7 +744,11 @@ fn RateLimiter* create_the_rate_limiter(int permits_per_minute, bool trust_proxy
     RateLimiter* rate_limiter = mem::new(RateLimiter);
     rate_limiter.permit_table.permits_per_minute = permits_per_minute;
     rate_limiter.permit_table.trust_proxy = trust_proxy;
-    rate_limiter.permit_table.table_mutex.init()!!;
+    if (catch rate_limiter.permit_table.table_mutex.init())
+    {
+        mem::free(rate_limiter);
+        return null;
+    }
     rate_limiter.permit_table.bucket_table.init(mem);
     return rate_limiter;
 }
@@ -788,7 +804,7 @@ fn void ensure_the_login_throttle_mutex_is_ready() @private
     int expected_stage = 0;
     if (the_login_throttle_mutex_stage.compare_exchange(&expected_stage, 1))
     {
-        the_login_throttle_mutex.init()!!;
+        (void)the_login_throttle_mutex.init();
         the_login_throttle_mutex_stage.store(2);
         return;
     }
@@ -847,10 +863,9 @@ fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_
         evict_the_stale_login_windows(now_milliseconds);
         tracked_count = the_login_window_table.len();
     }
-    LoginWindow*? login_window_option = the_login_window_table.get_ref(email_key);
-    if (@ok(login_window_option))
+    if (try existing_window = the_login_window_table.get_ref(email_key))
     {
-        *out_login_window = login_window_option!!;
+        *out_login_window = existing_window;
         return LOGIN_STORE_STORED;
     }
     if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS)
@@ -859,8 +874,12 @@ fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_
     }
     LoginWindow fresh_login_window = { .failure_count = 0, .window_start_milliseconds = now_milliseconds };
     the_login_window_table.set(email_key, fresh_login_window);
-    *out_login_window = the_login_window_table.get_ref(email_key)!!;
-    return LOGIN_STORE_STORED;
+    if (try inserted_window = the_login_window_table.get_ref(email_key))
+    {
+        *out_login_window = inserted_window;
+        return LOGIN_STORE_STORED;
+    }
+    return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
 }
 
 fn void raise_the_login_throttle_blind_latch(long now_milliseconds) @private
@@ -897,12 +916,15 @@ fn bool check_if_the_login_is_throttled(String email, long* retry_after_seconds_
         return false;
     }
     String email_key = build_the_email_key(email);
-    LoginWindow*? login_window_option = the_login_window_table.get_ref(email_key);
-    if (!@ok(login_window_option))
+    LoginWindow* login_window;
+    if (try found_window = the_login_window_table.get_ref(email_key))
+    {
+        login_window = found_window;
+    }
+    else
     {
         return false;
     }
-    LoginWindow* login_window = login_window_option!!;
     if (login_window.failure_count >= LOGIN_THROTTLE_FAILURE_LIMIT && now_milliseconds - login_window.window_start_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
     {
         if (retry_after_seconds_out != null)
