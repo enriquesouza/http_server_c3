@@ -377,6 +377,18 @@ fn void open_the_thread_arena(Allocator backing) @private
     allocators::top_temp = arena;
 }
 
+fn void recycle_the_thread_arena() @private
+{
+    TempAllocator* thread_arena = allocators::top_temp;
+    if (thread_arena == null)
+    {
+        return;
+    }
+    allocators::current_temp = null;
+    allocators::top_temp = null;
+    thread_arena.free();
+}
+
 fn void serve_the_connection(Server* server, TcpSocket* socket) @private
 {
     @pool()
@@ -516,6 +528,7 @@ fn void run_the_connection_task(void* context) @private
     serve_the_connection(connection_task.server, &connection_task.socket);
     forget_the_active_socket(connection_task.server, socket_descriptor);
     mem::free(connection_task);
+    recycle_the_thread_arena();
 }
 
 fn void take_the_termination_signal(CInt signal_number) @private
