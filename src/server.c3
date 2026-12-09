@@ -24,6 +24,73 @@ const int SERVER_KEEP_ALIVE_IDLE_SECONDS = 60;
 const int SERVER_KEEP_ALIVE_INTERVAL_SECONDS = 10;
 const int SERVER_HEADER_PHASE_TIMEOUT_SECONDS = 15;
 const sz SERVER_WORKER_STACK_BYTE_COUNT = 512 * 1024;
+const Duration SERVER_WORKER_IDLE_LIFETIME = (Duration)30 * time::SEC;
+
+extern fn void* mmap(void* address, usz length, int protection, int flags, int descriptor, long offset) @cname("mmap");
+extern fn int munmap(void* address, usz length) @cname("munmap");
+
+const usz PAGE_BACKING_HEADER_BYTES = 16;
+const int PAGE_BACKING_PROT_READ_WRITE = 3;
+const int PAGE_BACKING_MAP_PRIVATE = 0x02;
+const usz PAGE_BACKING_PAGE_BYTES = 4096;
+
+struct PageBackingAllocator (Allocator)
+{
+    usz mapping_count;
+}
+
+fn int read_the_page_backing_anonymous_flag() @private
+{
+    $if env::DARWIN:
+        return 0x1000;
+    $endif
+    return 0x20;
+}
+
+fn usz round_the_page_backing_bytes(usz bytes) @private
+{
+    return (bytes + PAGE_BACKING_PAGE_BYTES - 1) / PAGE_BACKING_PAGE_BYTES * PAGE_BACKING_PAGE_BYTES;
+}
+
+fn void*? PageBackingAllocator.acquire(&self, sz size, AllocInitType init_type, sz alignment) @dynamic
+{
+    (void)init_type;
+    (void)alignment;
+    usz mapping_length = round_the_page_backing_bytes((usz)size + PAGE_BACKING_HEADER_BYTES);
+    void* base = mmap(null, mapping_length, PAGE_BACKING_PROT_READ_WRITE, PAGE_BACKING_MAP_PRIVATE | read_the_page_backing_anonymous_flag(), -1, 0);
+    if ((iptr)base == -1)
+    {
+        return mem::OUT_OF_MEMORY~;
+    }
+    usz* length_slot = (usz*)base;
+    *length_slot = mapping_length;
+    return (char*)base + PAGE_BACKING_HEADER_BYTES;
+}
+
+fn void*? PageBackingAllocator.resize(&self, void* old_pointer, sz size, sz alignment) @dynamic
+{
+    (void)alignment;
+    usz mapping_length = *((usz*)((char*)old_pointer - PAGE_BACKING_HEADER_BYTES));
+    if ((usz)size + PAGE_BACKING_HEADER_BYTES <= mapping_length)
+    {
+        return old_pointer;
+    }
+    return mem::INVALID_ALLOC_SIZE~;
+}
+
+fn void PageBackingAllocator.release(&self, void* pointer, bool aligned) @dynamic
+{
+    (void)aligned;
+    if (pointer == null)
+    {
+        return;
+    }
+    char* base = (char*)pointer - PAGE_BACKING_HEADER_BYTES;
+    usz mapping_length = *((usz*)base);
+    (void)munmap(base, mapping_length);
+}
+
+PageBackingAllocator the_page_backing_allocator;
 const long SERVER_DRAIN_LIMIT_MILLISECONDS = 20 * 1000;
 const long SERVER_DRAIN_POLL_MILLISECONDS = 250;
 const int SERVER_ACCEPT_POLL_MILLISECONDS = 200;
@@ -453,6 +520,33 @@ fn void forget_the_active_socket(Server* server, NativeSocket socket_descriptor)
 }
 
 
+extern fn void* malloc_zone_pressure_relief(void* zone, usz goal) @cname("malloc_zone_pressure_relief");
+extern fn int malloc_trim(usz pad) @cname("malloc_trim");
+
+const long SERVER_MEMORY_SWEEP_INTERVAL_MILLISECONDS = 5000;
+
+long the_last_memory_sweep_milliseconds = 0;
+
+fn void sweep_the_released_pages_when_idle(Server* server) @private
+{
+    if (server.open_request_count.load() != 0)
+    {
+        return;
+    }
+    long now_milliseconds = get_the_monotonic_milliseconds();
+    if (now_milliseconds - the_last_memory_sweep_milliseconds < SERVER_MEMORY_SWEEP_INTERVAL_MILLISECONDS)
+    {
+        return;
+    }
+    the_last_memory_sweep_milliseconds = now_milliseconds;
+    $if env::DARWIN:
+        (void)malloc_zone_pressure_relief(null, 0);
+    $endif
+    $if env::LINUX:
+        (void)malloc_trim(0);
+    $endif
+}
+
 fn void run_the_accept_loop(void* context) @private
 {
     Server* server = (Server*)context;
@@ -465,6 +559,7 @@ fn void run_the_accept_loop(void* context) @private
         {
             if (ready == 0)
             {
+                sweep_the_released_pages_when_idle(server);
                 continue;
             }
         }
@@ -523,7 +618,7 @@ fn void run_the_connection_task(void* context) @private
 {
     ConnectionTask* connection_task = (ConnectionTask*)context;
     NativeSocket socket_descriptor = connection_task.socket.sock;
-    open_the_thread_arena(mem);
+    open_the_thread_arena(&the_page_backing_allocator);
     take_note_of_the_active_socket(connection_task.server, socket_descriptor);
     serve_the_connection(connection_task.server, &connection_task.socket);
     forget_the_active_socket(connection_task.server, socket_descriptor);
@@ -644,7 +739,7 @@ fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState
     }
     libc::signal(libc::SIGPIPE, &ignore_the_pipe_signal);
     int configured_worker_count = read_the_server_worker_count(configuration);
-    if (catch server.worker_pool.init(mem, configured_worker_count + 1, SERVER_CONNECTION_QUEUE_CAPACITY, time::DURATION_ZERO, { .stack_size = SERVER_WORKER_STACK_BYTE_COUNT }))
+    if (catch server.worker_pool.init(mem, configured_worker_count + 1, SERVER_CONNECTION_QUEUE_CAPACITY, SERVER_WORKER_IDLE_LIFETIME, { .stack_size = SERVER_WORKER_STACK_BYTE_COUNT }))
     {
         server.active_sockets_mutex.destroy();
         server.active_sockets.free();
