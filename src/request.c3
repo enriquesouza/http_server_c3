@@ -79,6 +79,7 @@ struct Request
 	RouteValue[REQUEST_MAXIMUM_PATH_PART_COUNT] route_value_slots;
 	int route_value_count;
 	QueryCollection query;
+	Allocator arena;
 }
 
 enum RequestRefusalKind : int
@@ -928,6 +929,7 @@ fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 	}
 	Request* request = mem::tnew(Request);
 	request.query = { .request = request };
+	request.arena = tmem;
 	request.method = "";
 	request.target_path = "";
 	request.query_string = "";

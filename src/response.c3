@@ -268,11 +268,6 @@ fn HttpResponse* create_the_response()
 	return response;
 }
 
-/* The zero-copy contract of the C twin (the nogeo-agent double-copy fix): a
-   body that already lives in the request arena is answered through the
-   borrowed view and the buffer keeps one sentinel byte — the send reads the
-   borrow while the buffer is non-empty, so the 537KB body never travels into
-   the heap and the kernel reads the arena slice straight in the writev. */
 fn void write_the_borrowed_json_to_the_response(HttpResponse* response, int status, String json_body, String content_type)
 {
 	response.status = status;
