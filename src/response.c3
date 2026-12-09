@@ -250,6 +250,7 @@ struct HttpResponse
 	List{HeaderPair} header_pairs;
 	DString body_buffer;
 	char[]* borrowed_body_bytes;
+	char[] borrowed_bytes_storage;
 	CachedBody* cached_body;
 	bool has_unwritable_header;
 }
@@ -258,12 +259,29 @@ fn HttpResponse* create_the_response()
 {
 	HttpResponse* response = mem::tnew(HttpResponse);
 	response.status = 0;
-	response.header_pairs.init(mem);
-	response.body_buffer = dstring::new(mem);
+	response.header_pairs.init(tmem);
+	response.body_buffer = dstring::new(tmem);
 	response.borrowed_body_bytes = null;
+	response.borrowed_bytes_storage = (char[])"";
 	response.cached_body = null;
 	response.has_unwritable_header = false;
 	return response;
+}
+
+/* The zero-copy contract of the C twin (the nogeo-agent double-copy fix): a
+   body that already lives in the request arena is answered through the
+   borrowed view and the buffer keeps one sentinel byte — the send reads the
+   borrow while the buffer is non-empty, so the 537KB body never travels into
+   the heap and the kernel reads the arena slice straight in the writev. */
+fn void write_the_borrowed_json_to_the_response(HttpResponse* response, int status, String json_body, String content_type)
+{
+	response.status = status;
+	response.borrowed_bytes_storage = json_body;
+	response.borrowed_body_bytes = &response.borrowed_bytes_storage;
+	response.body_buffer.clear();
+	response.body_buffer.append_char('B');
+	write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_TYPE, content_type);
+	write_the_header_to_the_response(response, RESPONSE_HEADER_VARY, RESPONSE_VARY_ACCEPT_ENCODING);
 }
 
 fn void dispose_the_response(HttpResponse* response)
@@ -272,13 +290,6 @@ fn void dispose_the_response(HttpResponse* response)
 	{
 		return;
 	}
-	foreach (&header_pair : response.header_pairs.array_view())
-	{
-		header_pair.name.free(mem);
-		header_pair.header_value.free(mem);
-	}
-	response.header_pairs.free();
-	response.body_buffer.free();
 	response.header_pairs = { };
 	response.body_buffer = { };
 	response.borrowed_body_bytes = null;
@@ -339,7 +350,7 @@ fn void write_the_header_to_the_response(HttpResponse* response, String name, St
 	{
 		return;
 	}
-	response.header_pairs.push({ .name = name.copy(mem), .header_value = value.copy(mem) });
+	response.header_pairs.push({ .name = name.copy(tmem), .header_value = value.copy(tmem) });
 }
 
 fn void write_the_retry_after_header_to_the_response(HttpResponse* response, long retry_after_seconds)
@@ -409,8 +420,20 @@ fn void write_json_to_the_response(HttpResponse* response, int status, String js
 
 fn void write_the_ok_envelope(HttpResponse* response, String result_json)
 {
-	String envelope = create_the_ok_envelope(result_json);
-	write_the_plain_json_to_the_response(response, HTTP_STATUS_OK, envelope);
+	response.status = HTTP_STATUS_OK;
+	response.borrowed_body_bytes = null;
+	response.body_buffer.clear();
+	response.body_buffer.append("{\"error_message\":null,\"result\":");
+	if (result_json.len > 0)
+	{
+		response.body_buffer.append(result_json);
+	}
+	else
+	{
+		response.body_buffer.append("null");
+	}
+	response.body_buffer.appendf(",\"has_more\":false,\"count_total\":0,\"save_changes_result\":1,\"type\":\"\"}");
+	write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_TYPE, RESPONSE_CONTENT_TYPE_PLAIN_JSON_TEXT);
 }
 
 macro void @write_the_ok_json(HttpResponse* response, #value)

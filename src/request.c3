@@ -228,12 +228,9 @@ fn void drop_the_consumed_bytes(RequestReader* reader) @private
 		reader.consumed_byte_count = 0;
 		return;
 	}
-	String kept_bytes = (String)reader.pending_buffer.array_view()[reader.consumed_byte_count..];
-	List{char} remaining_buffer;
-	remaining_buffer.init(mem);
-	remaining_buffer.push_all(kept_bytes);
-	reader.pending_buffer.free();
-	reader.pending_buffer = remaining_buffer;
+	char[] pending_view = reader.pending_buffer.array_view();
+	mem::move(pending_view[..kept_byte_count], pending_view[reader.consumed_byte_count..], kept_byte_count);
+	reader.pending_buffer.size = kept_byte_count;
 	reader.consumed_byte_count = 0;
 }
 
