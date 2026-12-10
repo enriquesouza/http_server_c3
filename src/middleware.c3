@@ -11,7 +11,7 @@ import std::encoding::hex;
 
 const String MIDDLEWARE_ALLOW_METHODS_TEXT = "GET,POST,PUT,PATCH,DELETE,OPTIONS,QUERY";
 const String MIDDLEWARE_ALLOW_HEADERS_TEXT = "content-type,authorization,accept,x-session-token";
-const String MIDDLEWARE_EXPOSE_HEADERS_TEXT = "retry-after,x-request-id";
+const String MIDDLEWARE_EXPOSE_HEADERS_TEXT = "retry-after,x-request-id,x-session-token";
 
 const String MIDDLEWARE_ACCESS_CONTROL_MAX_AGE_TEXT = "86400";
 
