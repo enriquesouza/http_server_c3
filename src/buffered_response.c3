@@ -1,6 +1,5 @@
 module foundation::http;
 
-
 import json_c3;
 
 struct Envelope
