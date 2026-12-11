@@ -102,6 +102,8 @@ const CInt RESPONSE_SEND_FLAGS = env::LINUX ??? 0x4000 : 0;
 
 const int RESPONSE_MAXIMUM_HEADER_COUNT = 64;
 
+const long RESPONSE_SEND_TOTAL_DEADLINE_MILLISECONDS = 60 * 1000;
+
 enum PrebuiltStatusLine : int
 {
 	OK,
@@ -244,6 +246,8 @@ fn String SecurityHeader.line(self)
 
 const AsciiCharset RESPONSE_OWS_SET = ascii::@create_set(" \t");
 
+alias CachedBodyReleaseFn = fn void(CachedBody* cached_body);
+
 struct HttpResponse
 {
 	int status;
@@ -252,6 +256,7 @@ struct HttpResponse
 	char[]* borrowed_body_bytes;
 	char[] borrowed_bytes_storage;
 	CachedBody* cached_body;
+	CachedBodyReleaseFn release_the_cached_body;
 	bool has_unwritable_header;
 }
 
@@ -264,6 +269,7 @@ fn HttpResponse* create_the_response()
 	response.borrowed_body_bytes = null;
 	response.borrowed_bytes_storage = (char[])"";
 	response.cached_body = null;
+	response.release_the_cached_body = null;
 	response.has_unwritable_header = false;
 	return response;
 }
@@ -279,16 +285,32 @@ fn void write_the_borrowed_json_to_the_response(HttpResponse* response, int stat
 	write_the_header_to_the_response(response, RESPONSE_HEADER_VARY, RESPONSE_VARY_ACCEPT_ENCODING);
 }
 
+fn void release_the_cached_body_of_the_response(HttpResponse* response) @private
+{
+	if (response == null)
+	{
+		return;
+	}
+	if (response.cached_body != null && response.release_the_cached_body != null)
+	{
+		response.release_the_cached_body(response.cached_body);
+	}
+	response.cached_body = null;
+	response.release_the_cached_body = null;
+}
+
 fn void dispose_the_response(HttpResponse* response)
 {
 	if (response == null)
 	{
 		return;
 	}
+	release_the_cached_body_of_the_response(response);
 	response.header_pairs = { };
 	response.body_buffer = { };
 	response.borrowed_body_bytes = null;
 	response.cached_body = null;
+	response.release_the_cached_body = null;
 }
 
 fn char[] read_the_body_bytes_of_the_response(HttpResponse* response)
@@ -765,7 +787,6 @@ fn void write_the_negotiated_body_to_the_response(Request* request, HttpResponse
 	{
 		return;
 	}
-	response.cached_body = null;
 	String accepted_encoding = get_the_accepted_encoding(request);
 	if (check_if_the_brotli_copy_answers_the_caller(cached_body, accepted_encoding))
 	{
@@ -869,10 +890,29 @@ fn String build_the_response_head(HttpResponse* response, sz body_byte_count, bo
 
 fn bool send_the_head_and_body_to_the_socket(TcpSocket* socket, char[] head_bytes, char[] body_bytes) @private
 {
+	return send_the_head_and_body_to_the_socket_before(
+		socket,
+		head_bytes,
+		body_bytes,
+		get_the_monotonic_milliseconds() + RESPONSE_SEND_TOTAL_DEADLINE_MILLISECONDS
+	);
+}
+
+fn bool send_the_head_and_body_to_the_socket_before(
+	TcpSocket* socket,
+	char[] head_bytes,
+	char[] body_bytes,
+	long send_deadline_milliseconds
+) @private
+{
 	sz sent_head_byte_count = 0;
 	sz sent_body_byte_count = 0;
 	while (sent_head_byte_count < head_bytes.len || sent_body_byte_count < body_bytes.len)
 	{
+		if (get_the_monotonic_milliseconds() >= send_deadline_milliseconds)
+		{
+			return false;
+		}
 		iptr sent_byte_count_now;
 		if (sent_head_byte_count < head_bytes.len && sent_body_byte_count == 0 && body_bytes.len > 0)
 		{
@@ -942,15 +982,22 @@ fn bool send_the_response_to_the_client_with_head_buffer(
 	DString* head_buffer
 )
 {
-	if (response == null || socket == null || head_buffer == null)
+	if (response == null || head_buffer == null)
 	{
+		return false;
+	}
+	if (socket == null)
+	{
+		release_the_cached_body_of_the_response(response);
 		return false;
 	}
 	if (response.has_unwritable_header)
 	{
 		head_buffer.clear();
 		head_buffer.append(RESPONSE_REFUSAL_HEAD_TEXT);
-		return send_the_head_and_body_to_the_socket(socket, head_buffer.str_view(), (char[])"");
+		bool refusal_was_sent = send_the_head_and_body_to_the_socket(socket, head_buffer.str_view(), (char[])"");
+		release_the_cached_body_of_the_response(response);
+		return refusal_was_sent;
 	}
 
 	char[] body_bytes = response.body_buffer.str_view();
@@ -964,7 +1011,9 @@ fn bool send_the_response_to_the_client_with_head_buffer(
 	head_buffer.clear();
 	build_the_response_head_into_the_buffer(head_buffer, response, body_byte_count, is_development);
 
-	return send_the_head_and_body_to_the_socket(socket, head_buffer.str_view(), body_bytes);
+	bool was_sent = send_the_head_and_body_to_the_socket(socket, head_buffer.str_view(), body_bytes);
+	release_the_cached_body_of_the_response(response);
+	return was_sent;
 }
 
 fn bool send_the_response_to_the_client(HttpResponse* response, TcpSocket* socket, bool is_development)

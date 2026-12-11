@@ -122,11 +122,15 @@ fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 	env::clear_var("ALUGUE_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(check_if_the_peer_may_name_the_caller("127.0.0.1"), "the empty allow-list keeps the trust posture");
+	assert(!check_if_the_peer_may_name_the_caller("8.8.8.8"), "the empty allow-list never lets a public peer name a caller");
+	assert(!check_if_the_peer_may_name_the_caller("not-an-address"), "the empty allow-list refuses a peer that is not an address");
 
 	RateLimiter* rate_limiter = create_the_rate_limiter(1, true);
 	assert(rate_limiter != null, "the limiter builds");
 	assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_EDGE_OTHER_ONE_TEXT) == 200, "the first forged identity earns its own bucket");
 	assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_EDGE_OTHER_TWO_TEXT) == 200, "the second forged identity earns its own bucket");
+	assert(admit_one_caller_through_the_forwarded_list(rate_limiter, "8.8.8.8", "1.1.1.1") == 200, "a public peer with an empty allow-list is admitted once");
+	assert(admit_one_caller_through_the_forwarded_list(rate_limiter, "8.8.8.8", "1.1.1.2") == 429, "a public peer cannot buy a second bucket with a forwarded name");
 
 	dispose_the_rate_limiter(rate_limiter);
 	env::clear_var("ALUGUE_TRUSTED_PROXIES");
@@ -191,14 +195,14 @@ fn void fiveStoredFailuresStillRefuseTheEmail() @test
 	long retry_after_seconds = 0;
 	for (int failure_index = 0; failure_index <= 3; failure_index = failure_index + 1)
 	{
-		save_the_login_failure(email_text);
-		assert(!check_if_the_login_is_throttled(email_text, &retry_after_seconds), "four failures do not refuse");
+		save_the_login_failure("203.0.113.9", email_text);
+		assert(!check_if_the_login_is_throttled("203.0.113.9", email_text, &retry_after_seconds), "four failures do not refuse");
 	}
-	save_the_login_failure(email_text);
-	assert(check_if_the_login_is_throttled(email_text, &retry_after_seconds), "the fifth failure refuses");
+	save_the_login_failure("203.0.113.9", email_text);
+	assert(check_if_the_login_is_throttled("203.0.113.9", email_text, &retry_after_seconds), "the fifth failure refuses");
 	assert(retry_after_seconds > 0, "the refusal promises a wait");
-	clear_the_login_failures(email_text);
-	assert(!check_if_the_login_is_throttled(email_text, &retry_after_seconds), "the cleared streak admits again");
+	clear_the_login_failures("203.0.113.9", email_text);
+	assert(!check_if_the_login_is_throttled("203.0.113.9", email_text, &retry_after_seconds), "the cleared streak admits again");
 	dispose_the_login_throttle_table();
 }
 
@@ -208,15 +212,15 @@ fn void theLoginThrottleFailsClosedWhenAFailureCannotBeStored() @test
 	assert(start_the_login_throttle_table(), "the throttle table starts");
 	assert(check_if_the_login_throttle_is_healthy(), "the throttle reports healthy");
 
-	save_the_login_failure("pinned-owner@example.com");
+	save_the_login_failure("203.0.113.9", "pinned-owner@example.com");
 	long retry_after_seconds = 0;
-	assert(!check_if_the_login_is_throttled("pinned-owner@example.com", &retry_after_seconds), "the stored failure does not refuse");
+	assert(!check_if_the_login_is_throttled("203.0.113.9", "pinned-owner@example.com", &retry_after_seconds), "the stored failure does not refuse");
 
 	arm_the_login_store_refusal_for_the_test(1);
-	save_the_login_failure("pinned-attacker@example.com");
-	assert(check_if_the_login_is_throttled("pinned-attacker@example.com", &retry_after_seconds), "the blind latch refuses the attacker");
+	save_the_login_failure("203.0.113.10", "pinned-attacker@example.com");
+	assert(check_if_the_login_is_throttled("203.0.113.10", "pinned-attacker@example.com", &retry_after_seconds), "the blind latch refuses the attacker");
 	assert(retry_after_seconds > 0, "the latch promises a wait");
-	assert(check_if_the_login_is_throttled("pinned-owner@example.com", &retry_after_seconds), "the latch covers every email");
+	assert(check_if_the_login_is_throttled("203.0.113.9", "pinned-owner@example.com", &retry_after_seconds), "the latch covers every email");
 	dispose_the_login_throttle_table();
 }
 
@@ -224,14 +228,81 @@ fn void theEmailKeyFoldsCaseAndPadding() @test
 {
 	clear_the_login_throttle_for_the_test();
 	assert(start_the_login_throttle_table(), "the throttle table starts");
-	save_the_login_failure("Pinned@Example.com");
-	save_the_login_failure("  pinned@example.com  ");
-	save_the_login_failure("PINNED@example.com");
-	save_the_login_failure("pinned@example.com");
+	save_the_login_failure("203.0.113.9", "Pinned@Example.com");
+	save_the_login_failure("203.0.113.9", "  pinned@example.com  ");
+	save_the_login_failure("203.0.113.9", "PINNED@example.com");
+	save_the_login_failure("203.0.113.9", "pinned@example.com");
 	long retry_after_seconds = 0;
-	assert(!check_if_the_login_is_throttled("pinned@example.com", &retry_after_seconds), "four folded failures do not refuse");
-	save_the_login_failure(" Pinned@EXAMPLE.com ");
-	assert(check_if_the_login_is_throttled("pinned@example.com", &retry_after_seconds), "the fifth folded failure refuses");
+	assert(!check_if_the_login_is_throttled("203.0.113.9", "pinned@example.com", &retry_after_seconds), "four folded failures do not refuse");
+	save_the_login_failure("203.0.113.9", " Pinned@EXAMPLE.com ");
+	assert(check_if_the_login_is_throttled("203.0.113.9", "pinned@example.com", &retry_after_seconds), "the fifth folded failure refuses");
+	dispose_the_login_throttle_table();
+}
+
+fn void theLoginPairLimitSparesTheVictimsOwnAddress() @test
+{
+	clear_the_login_throttle_for_the_test();
+	assert(start_the_login_throttle_table(), "the throttle table starts");
+	String email_text = "locked-out@example.com";
+	long retry_after_seconds = 0;
+	for (int failure_index = 0; failure_index <= 4; failure_index = failure_index + 1)
+	{
+		save_the_login_failure("203.0.113.66", email_text);
+	}
+	assert(check_if_the_login_is_throttled("203.0.113.66", email_text, &retry_after_seconds), "the attacking address is refused at five failures");
+	assert(!check_if_the_login_is_throttled("8.8.8.8", email_text, &retry_after_seconds), "the owner's own address still answers for the same email");
+	assert(!check_if_the_login_is_throttled("8.8.4.4", email_text, &retry_after_seconds), "a second honest address answers too");
+	dispose_the_login_throttle_table();
+}
+
+fn void theLoginPairKeyOutlivesTheRequestThatWroteIt() @test
+{
+	clear_the_login_throttle_for_the_test();
+	assert(start_the_login_throttle_table(), "the throttle table starts");
+	char[] probe_view = "";
+	@pool()
+	{
+		probe_view = "Survivor@Example.com".to_lower_tcopy();
+		save_the_login_failure("8.8.8.8", "Survivor@Example.com");
+	};
+	String scribble_text = "0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789";
+	for (int scribble_index = 0; scribble_index < 64; scribble_index = scribble_index + 1)
+	{
+		(void)string::tformat("%s%d", scribble_text, scribble_index);
+	}
+	assert(probe_view != "survivor@example.com", "the scribble reuses the memory of the exited request scope");
+	for (int failure_index = 0; failure_index <= 3; failure_index = failure_index + 1)
+	{
+		save_the_login_failure("8.8.8.8", "Survivor@Example.com");
+	}
+	long retry_after_seconds = 0;
+	assert(check_if_the_login_is_throttled("8.8.8.8", "Survivor@Example.com", &retry_after_seconds), "the first failure still counts after the memory of its request was reused");
+	dispose_the_login_throttle_table();
+}
+
+fn void theEmailWideCeilingBrakesTheDistributedSpray() @test
+{
+	clear_the_login_throttle_for_the_test();
+	assert(start_the_login_throttle_table(), "the throttle table starts");
+	String email_text = "sprayed@example.com";
+	long retry_after_seconds = 0;
+	for (int address_index = 0; address_index <= 8; address_index = address_index + 1)
+	{
+		String address_text = build_the_forged_address_text(address_index);
+		for (int failure_index = 0; failure_index <= 4; failure_index = failure_index + 1)
+		{
+			save_the_login_failure(address_text, email_text);
+		}
+		String fresh_address_text = build_the_forged_address_text(1000 + address_index);
+		assert(!check_if_the_login_is_throttled(fresh_address_text, email_text, &retry_after_seconds), "a fresh address answers while the email stays under fifty");
+	}
+	String last_address_text = build_the_forged_address_text(9);
+	for (int failure_index = 0; failure_index <= 4; failure_index = failure_index + 1)
+	{
+		save_the_login_failure(last_address_text, email_text);
+	}
+	assert(check_if_the_login_is_throttled(build_the_forged_address_text(2000), email_text, &retry_after_seconds), "the fiftieth failure closes the email to brand new addresses");
+	assert(retry_after_seconds > 0, "the spray brake promises a wait");
 	dispose_the_login_throttle_table();
 }
 

@@ -151,7 +151,7 @@ fn void theNormalAnswerStampsCredentialsAndExposeAlways() @test
 		write_the_cors_headers_to_the_response(&request, &scratch_response, allowed_origin_texts[..], seam);
 		assert(the_recorded_cors_stamp_count == 3, "three stamps on the allowed normal answer");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials on, byte for byte");
-		assert(cors_stamp(1) == "access-control-expose-headers=retry-after,x-request-id", "the expose list is the frozen pair");
+		assert(cors_stamp(1) == "access-control-expose-headers=retry-after,x-request-id,x-session-token", "the expose list is the frozen triple");
 		assert(cors_stamp(2) == "access-control-allow-origin=https://alugue.io", "the allowed origin echoes");
 		assert(the_recorded_status_write_for_the_test == 0, "a normal answer writes no status");
 		assert(the_clear_body_count_for_the_test == 0, "a normal answer clears no body");
@@ -173,7 +173,7 @@ fn void theNormalAnswerWithoutAnAllowedOriginStillStampsCredentials() @test
 		write_the_cors_headers_to_the_response(&request, &scratch_response, allowed_origin_texts[..], seam);
 		assert(the_recorded_cors_stamp_count == 2, "two stamps on the disallowed normal answer");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials ride regardless");
-		assert(cors_stamp(1) == "access-control-expose-headers=retry-after,x-request-id", "the expose list rides regardless");
+		assert(cors_stamp(1) == "access-control-expose-headers=retry-after,x-request-id,x-session-token", "the expose list rides regardless");
 
 		reset_the_middleware_recording();
 		HeaderPair[1] bare_request_header_pairs;

@@ -23,7 +23,9 @@ const sz RATE_LIMIT_MAXIMUM_BUCKET_COUNT = 100000;
 
 const long LOGIN_THROTTLE_WINDOW_MILLISECONDS = 15 * 60 * 1000;
 const uint LOGIN_THROTTLE_FAILURE_LIMIT = 5;
+const uint LOGIN_THROTTLE_EMAIL_FAILURE_LIMIT = 50;
 const sz LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS = 100000;
+const sz LOGIN_THROTTLE_MAXIMUM_TRACKED_PAIRS = 100000;
 
 const String RATE_LIMIT_FROZEN_REFUSAL_MESSAGE_TEXT = "Too many requests. Please wait a moment and try again.";
 
@@ -674,6 +676,61 @@ fn void find_the_caller_address(PermitTable* permit_table, Request* request, Str
     copy_the_address_key(out_caller_key, &peer_key);
 }
 
+fn String read_the_caller_address_of_the_request(Request* request)
+{
+    AddressKey caller_key = {};
+    if (request == null)
+    {
+        return "";
+    }
+    if (request.trusts_the_forwarded_name)
+    {
+        PermitTable trust_table = { .trust_proxy = true };
+        find_the_caller_address(&trust_table, request, request.peer_address, &caller_key);
+    }
+    else if (!parse_the_address(request.peer_address, &caller_key))
+    {
+        caller_key.address_byte_count = 0;
+    }
+    return render_the_address_key(&caller_key);
+}
+
+fn int read_the_address_group_value(AddressKey* address_key, int group_index) @private
+{
+    int high_byte = ((int)address_key.address_bytes[group_index * 2]) & 255;
+    int low_byte = ((int)address_key.address_bytes[group_index * 2 + 1]) & 255;
+    return (high_byte << 8) | low_byte;
+}
+
+fn String render_the_address_key(AddressKey* address_key) @private
+{
+    if (address_key.address_byte_count == RATE_LIMIT_IPV4_BYTE_COUNT)
+    {
+        return string::tformat(
+            "%d.%d.%d.%d",
+            ((int)address_key.address_bytes[0]) & 255,
+            ((int)address_key.address_bytes[1]) & 255,
+            ((int)address_key.address_bytes[2]) & 255,
+            ((int)address_key.address_bytes[3]) & 255
+        );
+    }
+    if (address_key.address_byte_count == RATE_LIMIT_IPV6_BYTE_COUNT)
+    {
+        return string::tformat(
+            "%x:%x:%x:%x:%x:%x:%x:%x",
+            read_the_address_group_value(address_key, 0),
+            read_the_address_group_value(address_key, 1),
+            read_the_address_group_value(address_key, 2),
+            read_the_address_group_value(address_key, 3),
+            read_the_address_group_value(address_key, 4),
+            read_the_address_group_value(address_key, 5),
+            read_the_address_group_value(address_key, 6),
+            read_the_address_group_value(address_key, 7)
+        );
+    }
+    return "";
+}
+
 
 fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
 {
@@ -701,14 +758,14 @@ fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
 
 fn bool check_if_the_peer_may_name_the_caller(String peer_address)
 {
-    if (the_trusted_proxy_entry_count == 0)
-    {
-        return true;
-    }
     AddressKey peer_key = {};
     if (!parse_the_address(peer_address, &peer_key))
     {
         return false;
+    }
+    if (the_trusted_proxy_entry_count == 0)
+    {
+        return !check_if_the_address_is_public_unicast(&peer_key);
     }
     foreach (&proxy_entry : the_trusted_proxy_entrys[:the_trusted_proxy_entry_count])
     {
@@ -820,7 +877,9 @@ fn void ensure_the_login_throttle_mutex_is_ready() @private
     }
 }
 
-map::HashMap{String, LoginWindow}* the_login_window_table = null;
+map::HashMap{String, LoginWindow}* the_login_pair_window_table = null;
+
+map::HashMap{String, LoginWindow}* the_login_email_window_table = null;
 
 long the_login_throttle_blind_start_milliseconds = 0;
 
@@ -838,6 +897,17 @@ fn String build_the_email_key(String email) @private
     return email.trim().to_lower_tcopy();
 }
 
+fn String build_the_login_pair_key(String caller_address, String email_key) @private
+{
+    AddressKey caller_key = {};
+    AddressKey bucket_key = {};
+    if (parse_the_address(caller_address, &caller_key))
+    {
+        build_the_bucket_key(&caller_key, &bucket_key);
+    }
+    return string::tformat("%s|%s", render_the_address_key(&bucket_key), email_key);
+}
+
 fn bool check_if_the_login_window_is_stale(LoginWindow* login_window, long now_milliseconds) @private
 {
     return now_milliseconds - login_window.window_start_milliseconds >= LOGIN_THROTTLE_WINDOW_MILLISECONDS;
@@ -848,7 +918,7 @@ fn void evict_the_stale_login_windows(long now_milliseconds) @private
     List{String} stale_email_keys;
     stale_email_keys.init(tmem);
     defer stale_email_keys.free();
-    foreach (it : the_login_window_table.iter())
+    foreach (it : the_login_email_window_table.iter())
     {
         if (check_if_the_login_window_is_stale(&it.value, now_milliseconds))
         {
@@ -857,20 +927,62 @@ fn void evict_the_stale_login_windows(long now_milliseconds) @private
     }
     foreach (String stale_email_key : stale_email_keys)
     {
-        the_login_window_table.remove(stale_email_key);
+        the_login_email_window_table.remove(stale_email_key);
+    }
+    List{String} stale_pair_keys;
+    stale_pair_keys.init(tmem);
+    defer stale_pair_keys.free();
+    foreach (it : the_login_pair_window_table.iter())
+    {
+        if (check_if_the_login_window_is_stale(&it.value, now_milliseconds))
+        {
+            stale_pair_keys.push(it.key);
+        }
+    }
+    foreach (String stale_pair_key : stale_pair_keys)
+    {
+        the_login_pair_window_table.remove(stale_pair_key);
     }
 }
 
-fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_milliseconds, LoginWindow** out_login_window) @private
+fn LoginStoreOutcome find_or_create_the_login_pair_window(String pair_key, long now_milliseconds, LoginWindow** out_login_window) @private
 {
     *out_login_window = null;
-    sz tracked_count = the_login_window_table.len();
+    sz tracked_count = the_login_pair_window_table.len();
+    if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_PAIRS)
+    {
+        evict_the_stale_login_windows(now_milliseconds);
+        tracked_count = the_login_pair_window_table.len();
+    }
+    if (try existing_window = the_login_pair_window_table.get_ref(pair_key))
+    {
+        *out_login_window = existing_window;
+        return LOGIN_STORE_STORED;
+    }
+    if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_PAIRS)
+    {
+        return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
+    }
+    LoginWindow fresh_login_window = { .failure_count = 0, .window_start_milliseconds = now_milliseconds };
+    the_login_pair_window_table.set(pair_key, fresh_login_window);
+    if (try inserted_window = the_login_pair_window_table.get_ref(pair_key))
+    {
+        *out_login_window = inserted_window;
+        return LOGIN_STORE_STORED;
+    }
+    return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
+}
+
+fn LoginStoreOutcome find_or_create_the_login_email_window(String email_key, long now_milliseconds, LoginWindow** out_login_window) @private
+{
+    *out_login_window = null;
+    sz tracked_count = the_login_email_window_table.len();
     if (tracked_count >= LOGIN_THROTTLE_MAXIMUM_TRACKED_EMAILS)
     {
         evict_the_stale_login_windows(now_milliseconds);
-        tracked_count = the_login_window_table.len();
+        tracked_count = the_login_email_window_table.len();
     }
-    if (try existing_window = the_login_window_table.get_ref(email_key))
+    if (try existing_window = the_login_email_window_table.get_ref(email_key))
     {
         *out_login_window = existing_window;
         return LOGIN_STORE_STORED;
@@ -880,8 +992,8 @@ fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_
         return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
     }
     LoginWindow fresh_login_window = { .failure_count = 0, .window_start_milliseconds = now_milliseconds };
-    the_login_window_table.set(email_key, fresh_login_window);
-    if (try inserted_window = the_login_window_table.get_ref(email_key))
+    the_login_email_window_table.set(email_key, fresh_login_window);
+    if (try inserted_window = the_login_email_window_table.get_ref(email_key))
     {
         *out_login_window = inserted_window;
         return LOGIN_STORE_STORED;
@@ -889,12 +1001,22 @@ fn LoginStoreOutcome find_or_create_the_login_window(String email_key, long now_
     return LOGIN_STORE_SKIPPED_FOR_A_FULL_MAP;
 }
 
+fn void count_the_login_failure_into_the_window(LoginWindow* login_window, long now_milliseconds) @private
+{
+    if (now_milliseconds - login_window.window_start_milliseconds >= LOGIN_THROTTLE_WINDOW_MILLISECONDS)
+    {
+        login_window.failure_count = 0;
+        login_window.window_start_milliseconds = now_milliseconds;
+    }
+    login_window.failure_count = login_window.failure_count + 1;
+}
+
 fn void raise_the_login_throttle_blind_latch(long now_milliseconds) @private
 {
     the_login_throttle_blind_start_milliseconds = now_milliseconds;
 }
 
-fn bool check_if_the_login_is_throttled(String email, long* retry_after_seconds_out)
+fn bool check_if_the_login_is_throttled(String caller_address, String email, long* retry_after_seconds_out)
 {
     if (retry_after_seconds_out != null)
     {
@@ -918,28 +1040,35 @@ fn bool check_if_the_login_is_throttled(String email, long* retry_after_seconds_
         }
         return true;
     }
-    if (the_login_window_table == null)
+    if (the_login_pair_window_table == null || the_login_email_window_table == null)
     {
         return false;
     }
-    String email_key = build_the_email_key(email);
-    LoginWindow* login_window;
-    if (try found_window = the_login_window_table.get_ref(email_key))
+    String email_key  = build_the_email_key(email);
+    String pair_key   = build_the_login_pair_key(caller_address, email_key);
+    if (try pair_window = the_login_pair_window_table.get_ref(pair_key))
     {
-        login_window = found_window;
-    }
-    else
-    {
-        return false;
-    }
-    if (login_window.failure_count >= LOGIN_THROTTLE_FAILURE_LIMIT && now_milliseconds - login_window.window_start_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
-    {
-        if (retry_after_seconds_out != null)
+        if (pair_window.failure_count >= LOGIN_THROTTLE_FAILURE_LIMIT && now_milliseconds - pair_window.window_start_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
         {
-            long remaining_milliseconds = login_window.window_start_milliseconds + LOGIN_THROTTLE_WINDOW_MILLISECONDS - now_milliseconds;
-            *retry_after_seconds_out = remaining_milliseconds / 1000 + 1;
+            if (retry_after_seconds_out != null)
+            {
+                long remaining_milliseconds = pair_window.window_start_milliseconds + LOGIN_THROTTLE_WINDOW_MILLISECONDS - now_milliseconds;
+                *retry_after_seconds_out = remaining_milliseconds / 1000 + 1;
+            }
+            return true;
         }
-        return true;
+    }
+    if (try email_window = the_login_email_window_table.get_ref(email_key))
+    {
+        if (email_window.failure_count >= LOGIN_THROTTLE_EMAIL_FAILURE_LIMIT && now_milliseconds - email_window.window_start_milliseconds < LOGIN_THROTTLE_WINDOW_MILLISECONDS)
+        {
+            if (retry_after_seconds_out != null)
+            {
+                long remaining_milliseconds = email_window.window_start_milliseconds + LOGIN_THROTTLE_WINDOW_MILLISECONDS - now_milliseconds;
+                *retry_after_seconds_out = remaining_milliseconds / 1000 + 1;
+            }
+            return true;
+        }
     }
     return false;
 }
@@ -949,17 +1078,22 @@ fn bool start_the_login_throttle_table()
     ensure_the_login_throttle_mutex_is_ready();
     the_login_throttle_mutex.lock();
     defer the_login_throttle_mutex.unlock();
-    if (the_login_window_table == null)
+    if (the_login_pair_window_table == null)
     {
-        the_login_window_table = mem::new(map::HashMap{String, LoginWindow});
-        the_login_window_table.init(mem);
+        the_login_pair_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_pair_window_table.init(mem);
     }
-    return the_login_window_table != null;
+    if (the_login_email_window_table == null)
+    {
+        the_login_email_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_email_window_table.init(mem);
+    }
+    return the_login_pair_window_table != null && the_login_email_window_table != null;
 }
 
 fn bool check_if_the_login_throttle_is_healthy()
 {
-    return the_login_window_table != null;
+    return the_login_pair_window_table != null && the_login_email_window_table != null;
 }
 
 fn void dispose_the_login_throttle_table()
@@ -967,16 +1101,22 @@ fn void dispose_the_login_throttle_table()
     ensure_the_login_throttle_mutex_is_ready();
     the_login_throttle_mutex.lock();
     defer the_login_throttle_mutex.unlock();
-    if (the_login_window_table != null)
+    if (the_login_pair_window_table != null)
     {
-        the_login_window_table.free();
-        mem::free(the_login_window_table);
-        the_login_window_table = null;
+        the_login_pair_window_table.free();
+        mem::free(the_login_pair_window_table);
+        the_login_pair_window_table = null;
+    }
+    if (the_login_email_window_table != null)
+    {
+        the_login_email_window_table.free();
+        mem::free(the_login_email_window_table);
+        the_login_email_window_table = null;
     }
     the_login_throttle_blind_start_milliseconds = 0;
 }
 
-fn void save_the_login_failure(String email)
+fn void save_the_login_failure(String caller_address, String email)
 {
     if (email.len == 0)
     {
@@ -987,34 +1127,33 @@ fn void save_the_login_failure(String email)
     long now_milliseconds = get_the_monotonic_milliseconds();
     the_login_throttle_mutex.lock();
     defer the_login_throttle_mutex.unlock();
-    if (the_login_window_table == null)
+    if (the_login_pair_window_table == null)
     {
-        the_login_window_table = mem::new(map::HashMap{String, LoginWindow});
-        the_login_window_table.init(mem);
+        the_login_pair_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_pair_window_table.init(mem);
     }
-    LoginWindow* login_window = null;
-    LoginStoreOutcome store_outcome = LOGIN_STORE_STORED;
+    if (the_login_email_window_table == null)
+    {
+        the_login_email_window_table = mem::new(map::HashMap{String, LoginWindow});
+        the_login_email_window_table.init(mem);
+    }
     if (the_login_store_refusal_count_for_the_test > 0)
     {
         the_login_store_refusal_count_for_the_test = the_login_store_refusal_count_for_the_test - 1;
-        store_outcome = LOGIN_STORE_REFUSED_BY_MEMORY;
-    }
-    else
-    {
-        store_outcome = find_or_create_the_login_window(email_key, now_milliseconds, &login_window);
-    }
-    if (store_outcome == LOGIN_STORE_REFUSED_BY_MEMORY)
-    {
         raise_the_login_throttle_blind_latch(now_milliseconds);
+        return;
     }
-    else if (store_outcome == LOGIN_STORE_STORED && login_window != null)
+    LoginWindow* pair_window = null;
+    LoginStoreOutcome pair_outcome = find_or_create_the_login_pair_window(build_the_login_pair_key(caller_address, email_key), now_milliseconds, &pair_window);
+    if (pair_outcome == LOGIN_STORE_STORED && pair_window != null)
     {
-        if (now_milliseconds - login_window.window_start_milliseconds >= LOGIN_THROTTLE_WINDOW_MILLISECONDS)
-        {
-            login_window.failure_count = 0;
-            login_window.window_start_milliseconds = now_milliseconds;
-        }
-        login_window.failure_count = login_window.failure_count + 1;
+        count_the_login_failure_into_the_window(pair_window, now_milliseconds);
+    }
+    LoginWindow* email_window = null;
+    LoginStoreOutcome email_outcome = find_or_create_the_login_email_window(email_key, now_milliseconds, &email_window);
+    if (email_outcome == LOGIN_STORE_STORED && email_window != null)
+    {
+        count_the_login_failure_into_the_window(email_window, now_milliseconds);
     }
 }
 
@@ -1033,17 +1172,23 @@ fn void clear_the_login_throttle_for_the_test()
     defer the_login_throttle_mutex.unlock();
     the_login_store_refusal_count_for_the_test = 0;
     the_login_throttle_blind_start_milliseconds = 0;
-    if (the_login_window_table != null)
+    if (the_login_pair_window_table != null)
     {
-        the_login_window_table.free();
-        mem::free(the_login_window_table);
-        the_login_window_table = null;
+        the_login_pair_window_table.free();
+        mem::free(the_login_pair_window_table);
+        the_login_pair_window_table = null;
+    }
+    if (the_login_email_window_table != null)
+    {
+        the_login_email_window_table.free();
+        mem::free(the_login_email_window_table);
+        the_login_email_window_table = null;
     }
 }
 
-fn void clear_the_login_failures(String email)
+fn void clear_the_login_failures(String caller_address, String email)
 {
-    if (email.len == 0 || the_login_window_table == null)
+    if (email.len == 0 || the_login_pair_window_table == null)
     {
         return;
     }
@@ -1051,5 +1196,6 @@ fn void clear_the_login_failures(String email)
     String email_key = build_the_email_key(email);
     the_login_throttle_mutex.lock();
     defer the_login_throttle_mutex.unlock();
-    the_login_window_table.remove(email_key);
+    String pair_key = build_the_login_pair_key(caller_address, email_key);
+    the_login_pair_window_table.remove(pair_key);
 }

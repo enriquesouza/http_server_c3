@@ -361,6 +361,8 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
     String[1] no_origins = { "" };
     RouteMatch route_match;
     RouteHandler handler_function = find_the_route_for_the_request(server.router, request, &route_match);
+    request.peer_address = peer_address;
+    request.trusts_the_forwarded_name = route_match.rate_limiter != null && route_match.rate_limiter.permit_table.trust_proxy;
     if (check_if_the_request_is_a_preflight(request))
     {
         if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
@@ -587,7 +589,7 @@ fn void run_the_accept_loop(void* context) @private
         {
             (void)connection_task.socket.close();
             mem::free(connection_task);
-            break;
+            continue;
         }
     }
 }

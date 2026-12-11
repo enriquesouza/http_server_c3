@@ -28,6 +28,10 @@ const long REQUEST_HEADER_DEADLINE_MILLISECONDS = 5 * 1000;
 const sz REQUEST_BODY_MINIMUM_THROUGHPUT_BYTES_PER_SECOND = 16 * 1024;
 const long REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS     = 120 * 1000;
 
+const int REQUEST_MAXIMUM_TRAILER_COUNT = 100;
+
+const sz REQUEST_MAXIMUM_TRAILER_SECTION_BYTE_COUNT = 64 * 1024;
+
 const String REQUEST_CONTINUE_RESPONSE_TEXT = "HTTP/1.1 100 Continue\r\n\r\n";
 
 const String REQUEST_HEADER_NAME_CONTENT_LENGTH    = "content-length";
@@ -78,6 +82,8 @@ struct Request
 	int path_part_count;
 	RouteValue[REQUEST_MAXIMUM_PATH_PART_COUNT] route_value_slots;
 	int route_value_count;
+	String peer_address;
+	bool trusts_the_forwarded_name;
 	QueryCollection query;
 	Allocator arena;
 }
@@ -865,18 +871,32 @@ fn BodyReadOutcome read_the_chunked_body(
 		}
 		next_chunk_index = next_chunk_index + (sz)chunk_size + 2;
 	}
+	int trailer_line_count      = 0;
+	sz trailer_byte_total_count = 0;
 	while (true)
 	{
 		String trailer_line;
 		long next_index = take_the_line(reader, next_chunk_index, &trailer_line);
 		if (next_index < 0)
 		{
-			return BodyReadOutcome.MALFORMED;
+			return refuse_the_body_read_failure(reader);
 		}
 		next_chunk_index = (sz)next_index;
 		if (trailer_line.len == 0)
 		{
 			break;
+		}
+		trailer_line_count = trailer_line_count + 1;
+		trailer_byte_total_count = trailer_byte_total_count + trailer_line.len;
+		if (trailer_byte_total_count > REQUEST_MAXIMUM_TRAILER_SECTION_BYTE_COUNT)
+		{
+			disarm_the_read_phase(reader);
+			return BodyReadOutcome.TOO_LARGE;
+		}
+		if (trailer_line_count > REQUEST_MAXIMUM_TRAILER_COUNT)
+		{
+			disarm_the_read_phase(reader);
+			return BodyReadOutcome.MALFORMED;
 		}
 	}
 	request.body_bytes = ((String)reassembled_body_buffer.array_view())[:reassembled_body_buffer.len()].tcopy();
@@ -939,6 +959,8 @@ fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 	request.decoded_query_pairs_are_ready = false;
 	request.path_part_count = 0;
 	request.route_value_count = 0;
+	request.peer_address = "";
+	request.trusts_the_forwarded_name = false;
 	long section_end_index = read_the_header_section(reader);
 	if (section_end_index == -3 || section_end_index == -4)
 	{
