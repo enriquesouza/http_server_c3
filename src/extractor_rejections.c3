@@ -68,24 +68,13 @@ fn bool check_and_write_the_first_missing_body_field_rejection(
 	ExtractorRejectionWriteFn write_the_rejection
 )
 {
-	if (body_document == null)
+	String absent_field = "";
+	if (!json_c3::find_the_first_absent_field(body_document, required_fields, &absent_field))
 	{
 		return false;
 	}
-	foreach (String field : required_fields)
-	{
-		if (field.len == 0)
-		{
-			continue;
-		}
-		if (try body_document.get(field))
-		{
-			continue;
-		}
-		write_the_json_body_missing_field_rejection(response, field, body_bytes, write_the_rejection);
-		return true;
-	}
-	return false;
+	write_the_json_body_missing_field_rejection(response, absent_field, body_bytes, write_the_rejection);
+	return true;
 }
 
 fn bool parse_the_query_integer(
