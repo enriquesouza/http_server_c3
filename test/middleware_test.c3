@@ -149,10 +149,11 @@ fn void theNormalAnswerStampsCredentialsAndExposeAlways() @test
 		fill_the_middleware_request(&request, request_header_pairs[..], "GET", "https://alugue.io", false);
 		String[1] allowed_origin_texts = { "https://alugue.io" };
 		write_the_cors_headers_to_the_response(&request, &scratch_response, allowed_origin_texts[..], seam);
-		assert(the_recorded_cors_stamp_count == 3, "three stamps on the allowed normal answer");
+		assert(the_recorded_cors_stamp_count == 4, "four stamps on the allowed normal answer");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials on, byte for byte");
 		assert(cors_stamp(1) == "access-control-expose-headers=retry-after,x-request-id,x-session-token", "the expose list is the frozen triple");
 		assert(cors_stamp(2) == "access-control-allow-origin=https://alugue.io", "the allowed origin echoes");
+		assert(cors_stamp(3) == "vary=Origin", "the echoed origin varies the cache");
 		assert(the_recorded_status_write_for_the_test == 0, "a normal answer writes no status");
 		assert(the_clear_body_count_for_the_test == 0, "a normal answer clears no body");
 	};
@@ -186,7 +187,7 @@ fn void theNormalAnswerWithoutAnAllowedOriginStillStampsCredentials() @test
 	};
 }
 
-fn void theAllowedPreflightAnswersTheEmpty200WithFiveStamps() @test
+fn void theAllowedPreflightAnswersTheEmpty200WithSixStamps() @test
 {
 	@pool()
 	{
@@ -199,12 +200,13 @@ fn void theAllowedPreflightAnswersTheEmpty200WithFiveStamps() @test
 		fill_the_middleware_request(&request, request_header_pairs[..], "OPTIONS", "https://alugue.io", true);
 		String[1] allowed_origin_texts = { "https://alugue.io" };
 		write_the_cors_headers_to_the_response(&request, &scratch_response, allowed_origin_texts[..], seam);
-		assert(the_recorded_cors_stamp_count == 5, "the five preflight stamps");
+		assert(the_recorded_cors_stamp_count == 6, "the six preflight stamps");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials first");
 		assert(cors_stamp(1) == "access-control-allow-methods=GET,POST,PUT,PATCH,DELETE,OPTIONS,QUERY", "the exact method list, QUERY included, no spaces");
 		assert(cors_stamp(2) == "access-control-allow-headers=content-type,authorization,accept,x-session-token", "the exact header list, session token included");
 		assert(cors_stamp(3) == "access-control-allow-origin=https://alugue.io", "the origin echo");
 		assert(cors_stamp(4) == "access-control-max-age=86400", "the day of seconds");
+		assert(cors_stamp(5) == "vary=Origin", "the echoed origin varies the cache");
 		assert(the_recorded_status_write_for_the_test == 200, "the empty 200 preflight answer");
 		assert(the_clear_body_count_for_the_test == 0, "the allowed preflight clears nothing");
 	};
@@ -225,7 +227,7 @@ fn void theAllowedPreflightKeepsAnAlreadyWrittenStatus() @test
 		String[1] allowed_origin_texts = { "https://alugue.io" };
 		write_the_cors_headers_to_the_response(&request, &scratch_response, allowed_origin_texts[..], seam);
 		assert(the_recorded_status_write_for_the_test == 0, "the metered preflight keeps its status");
-		assert(the_recorded_cors_stamp_count == 5, "the five stamps still ride");
+		assert(the_recorded_cors_stamp_count == 6, "the six stamps still ride");
 	};
 }
 

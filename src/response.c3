@@ -15,21 +15,6 @@ import json_c3;
 
 const String HTTP_REQUEST_NUMBER_HEADER = "x-request-id";
 
-const String RESPONSE_KEY_ERROR_MESSAGE       = "error_message";
-const String RESPONSE_KEY_RESULT              = "result";
-const String RESPONSE_KEY_HAS_MORE            = "has_more";
-const String RESPONSE_KEY_COUNT_TOTAL         = "count_total";
-const String RESPONSE_KEY_SAVE_CHANGES_RESULT = "save_changes_result";
-const String RESPONSE_KEY_TYPE                = "type";
-const String RESPONSE_KEY_PERSONAL_DOCUMENT   = "personal_document";
-const String RESPONSE_KEY_MOBILE_PHONE        = "mobile_phone";
-const String RESPONSE_KEY_LANDLINE_PHONE      = "landline_phone";
-const String RESPONSE_KEY_OCCUPATION_ID       = "occupation_id";
-const String RESPONSE_KEY_QUALITY_SCORE       = "quality_score";
-const String RESPONSE_KEY_QUALITY_GRADE       = "quality_grade";
-const String RESPONSE_KEY_SENDER_FIRST_NAME   = "sender_first_name";
-const String RESPONSE_KEY_RECEIVER_FIRST_NAME = "receiver_first_name";
-
 const String RESPONSE_HEADER_CONTENT_TYPE               = "content-type";
 const String RESPONSE_HEADER_CONTENT_LENGTH             = "content-length";
 const String RESPONSE_HEADER_VARY                       = "vary";
@@ -53,38 +38,6 @@ const String RESPONSE_HEADER_LINE_END_TEXT              = "\r\n\r\n";
 
 const int HTTP_STATUS_OK = 200;
 
-const String RESPONSE_KEY_ADVERTISER_ID       = "advertiser_id";
-const String RESPONSE_KEY_HOUSE_NUMBER        = "house_number";
-const String RESPONSE_KEY_NEIGHBORHOOD        = "neighborhood";
-const String RESPONSE_KEY_LISTING_TYPE        = "listing_type";
-const String RESPONSE_KEY_LISTING_TITLE       = "listing_title";
-const String RESPONSE_KEY_PERIOD_PRICE        = "period_price";
-const String RESPONSE_KEY_PERIOD_DESCRIPTION  = "period_description";
-const String RESPONSE_KEY_HOURLY_PRICE        = "hourly_price";
-const String RESPONSE_KEY_DAILY_PRICE         = "daily_price";
-const String RESPONSE_KEY_WEEKLY_PRICE        = "weekly_price";
-const String RESPONSE_KEY_MONTHLY_PRICE       = "monthly_price";
-const String RESPONSE_KEY_YEARLY_PRICE        = "yearly_price";
-const String RESPONSE_KEY_PRICES_JSONB        = "prices_jsonb";
-const String RESPONSE_KEY_AVAILABILITY_JSONB  = "availability_jsonb";
-const String RESPONSE_KEY_PARENT_LISTING_ID   = "parent_listing_id";
-const String RESPONSE_KEY_DEACTIVATION_REASON = "deactivation_reason";
-const String RESPONSE_KEY_PHOTO_REVISIT       = "photo_revisit";
-const String RESPONSE_KEY_CONTACT_PHONE       = "contact_phone";
-const String RESPONSE_KEY_CHECK_IN_DATE       = "check_in_date";
-const String RESPONSE_KEY_CHECK_OUT_DATE      = "check_out_date";
-const String RESPONSE_KEY_BOOKING_REQUEST     = "booking_request";
-const String RESPONSE_KEY_MODEL_VERSION       = "model_version";
-const String RESPONSE_KEY_PHOTO_QUALITY       = "photo_quality";
-const String RESPONSE_KEY_RECEIVER_CLIENT_ID  = "receiver_client_id";
-const String RESPONSE_KEY_PROVIDER_HIDDEN     = "provider_hidden";
-const String RESPONSE_KEY_OWNER_MANAGED       = "owner_managed";
-const String RESPONSE_KEY_LLM_DESCRIPTION     = "llm_description";
-const String RESPONSE_KEY_DUPLICATE_OF        = "duplicate_of";
-const String RESPONSE_KEY_SOURCE_RATING       = "source_rating";
-const String RESPONSE_KEY_SOURCE_RATING_COUNT = "source_rating_count";
-const String RESPONSE_KEY_PRICE_STATUS        = "price_status";
-const String RESPONSE_KEY_BOOKINGS_TOTAL      = "bookings_total";
 
 const int HTTP_STATUS_PAYLOAD_TOO_LARGE = 413;
 
@@ -340,14 +293,24 @@ fn void clear_the_body_of_the_response(HttpResponse* response)
 
 fn bool check_if_the_header_text_is_writable(String text) @private
 {
-	return !text.contains("\r") && !text.contains("\n");
+	return !array::@any(text, fn bool (char text_byte, sz index) => text_byte != '\t' && text_byte.is_cntrl());
+}
+
+fn bool check_if_the_header_is_writable(String name, String value) @private
+{
+	return check_if_the_text_is_a_token(name) && check_if_the_header_text_is_writable(value);
+}
+
+fn bool check_if_the_header_is_framing(String name) @private
+{
+	return name.compare_to_ignore_case(RESPONSE_HEADER_CONTENT_LENGTH) == 0 || name.compare_to_ignore_case(REQUEST_HEADER_NAME_TRANSFER_ENCODING) == 0;
 }
 
 fn void latch_the_unwritable_header_refusal(HttpResponse* response) @private
 {
 	if (!response.has_unwritable_header)
 	{
-		io::eprintn("a response header carried CR, LF, or NUL — the response is refused");
+		io::eprintn("a response header carried a control byte or an invalid name — the response is refused");
 		response.has_unwritable_header = true;
 	}
 }
@@ -358,7 +321,7 @@ fn void write_the_header_to_the_response(HttpResponse* response, String name, St
 	{
 		return;
 	}
-	if (!check_if_the_header_text_is_writable(name) || !check_if_the_header_text_is_writable(value))
+	if (!check_if_the_header_is_writable(name, value))
 	{
 		latch_the_unwritable_header_refusal(response);
 		return;
@@ -437,20 +400,7 @@ fn void write_json_to_the_response(HttpResponse* response, int status, String js
 
 fn void write_the_ok_envelope(HttpResponse* response, String result_json)
 {
-	response.status = HTTP_STATUS_OK;
-	response.borrowed_body_bytes = null;
-	response.body_buffer.clear();
-	response.body_buffer.append("{\"error_message\":null,\"result\":");
-	if (result_json.len > 0)
-	{
-		response.body_buffer.append(result_json);
-	}
-	else
-	{
-		response.body_buffer.append("null");
-	}
-	response.body_buffer.appendf(",\"has_more\":false,\"count_total\":0,\"save_changes_result\":1,\"type\":\"\"}");
-	write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_TYPE, RESPONSE_CONTENT_TYPE_PLAIN_JSON_TEXT);
+	write_the_plain_json_to_the_response(response, HTTP_STATUS_OK, create_the_ok_envelope(result_json));
 }
 
 macro void @write_the_ok_json(HttpResponse* response, #value)
@@ -633,43 +583,47 @@ fn bool read_the_quality_value(String quality, double* out_quality_value) @priva
 	{
 		return false;
 	}
-	sz byte_index        = 0;
-	double quality_value = 0.0;
-	bool saw_digit       = false;
-	while (byte_index < quality.len && ascii::is_digit(quality[byte_index]))
+	bool saw_digit = false;
+	bool saw_dot = false;
+	foreach (ch : quality)
 	{
-		quality_value = quality_value * 10.0 + (double)(quality[byte_index] - '0');
-		saw_digit = true;
-		byte_index = byte_index + 1;
-	}
-	if (byte_index < quality.len && quality[byte_index] == '.')
-	{
-		byte_index = byte_index + 1;
-		double fraction_scale = 0.1;
-		while (byte_index < quality.len && ascii::is_digit(quality[byte_index]))
+		if (ch.is_digit())
 		{
-			quality_value = quality_value + (double)(quality[byte_index] - '0') * fraction_scale;
-			fraction_scale = fraction_scale / 10.0;
 			saw_digit = true;
-			byte_index = byte_index + 1;
+			continue;
 		}
+		if (ch == '.' && !saw_dot)
+		{
+			saw_dot = true;
+			continue;
+		}
+		return false;
 	}
-	if (!saw_digit || byte_index != quality.len)
+	if (!saw_digit)
 	{
 		return false;
 	}
-	*out_quality_value = quality_value;
-	return true;
+	if (try parsed = quality.to_double())
+	{
+		*out_quality_value = parsed;
+		return true;
+	}
+	return false;
 }
 
 fn bool check_if_the_accepted_encoding_wants_brotli(String accepted_encoding) @private
+{
+	return check_if_the_accepted_encoding_wants_the_coding(accepted_encoding, RESPONSE_ENCODING_BROTLI_TEXT);
+}
+
+fn bool check_if_the_accepted_encoding_wants_the_coding(String accepted_encoding, String wanted_coding) @private
 {
 	if (accepted_encoding.len == 0)
 	{
 		return false;
 	}
-	bool has_brotli_quality       = false;
-	double brotli_quality_value   = 0.0;
+	bool has_wanted_quality       = false;
+	double wanted_quality_value   = 0.0;
 	bool has_wildcard_quality     = false;
 	double wildcard_quality_value = 0.0;
 	foreach (String coding : accepted_encoding.split(tmem, ","))
@@ -681,7 +635,7 @@ fn bool check_if_the_accepted_encoding_wants_brotli(String accepted_encoding) @p
 		}
 		String[] parameters   = trimmed_coding.split(tmem, ";");
 		String coding_name     = parameters[0].trim_charset(RESPONSE_OWS_SET);
-		bool is_brotli_coding   = coding_name.compare_to_ignore_case(RESPONSE_ENCODING_BROTLI_TEXT) == 0;
+		bool is_wanted_coding   = coding_name.compare_to_ignore_case(wanted_coding) == 0;
 		bool is_wildcard_coding = coding_name == "*";
 		bool has_quality       = false;
 		double quality_value   = 1.0;
@@ -702,7 +656,7 @@ fn bool check_if_the_accepted_encoding_wants_brotli(String accepted_encoding) @p
 				continue;
 			}
 			String quality_key = trimmed_parameter[:equals_index].trim_charset(RESPONSE_OWS_SET);
-			if (quality_key.len != 1 || (quality_key[0] != 'q' && quality_key[0] != 'Q'))
+			if (quality_key.compare_to_ignore_case("q") != 0)
 			{
 				continue;
 			}
@@ -714,26 +668,20 @@ fn bool check_if_the_accepted_encoding_wants_brotli(String accepted_encoding) @p
 				has_quality = true;
 			}
 		}
-		if (is_brotli_coding)
+		if (is_wanted_coding)
 		{
-			has_brotli_quality = true;
-			if (quality_value > brotli_quality_value)
-			{
-				brotli_quality_value = quality_value;
-			}
+			has_wanted_quality = true;
+			wanted_quality_value = max(quality_value, wanted_quality_value);
 		}
 		else if (is_wildcard_coding)
 		{
 			has_wildcard_quality = true;
-			if (quality_value > wildcard_quality_value)
-			{
-				wildcard_quality_value = quality_value;
-			}
+			wildcard_quality_value = max(quality_value, wildcard_quality_value);
 		}
 	}
-	if (has_brotli_quality)
+	if (has_wanted_quality)
 	{
-		return brotli_quality_value > 0.0;
+		return wanted_quality_value > 0.0;
 	}
 	return has_wildcard_quality && wildcard_quality_value > 0.0;
 }
@@ -767,8 +715,11 @@ fn String? get_the_body_for_the_encoding(CachedBody* cached_body, String accepte
 	{
 		return RESPONSE_BODY_ABSENT~;
 	}
-	bool wants_brotli  = check_if_the_brotli_copy_answers_the_caller(cached_body, accepted_encoding);
-	String chosen_body = wants_brotli ? cached_body.brotli : cached_body.raw;
+	String chosen_body = cached_body.raw;
+	if (check_if_the_brotli_copy_answers_the_caller(cached_body, accepted_encoding))
+	{
+		chosen_body = cached_body.brotli;
+	}
 	if (chosen_body.len == 0)
 	{
 		return RESPONSE_BODY_ABSENT~;
@@ -841,6 +792,15 @@ fn String get_the_prebuilt_status_line(int status) @private
 	return "";
 }
 
+fn int get_the_sendable_status(int status) @private
+{
+	if (status < 100 || status > 599)
+	{
+		return 500;
+	}
+	return status;
+}
+
 fn void build_the_response_head_into_the_buffer(
 	DString* head_buffer,
 	HttpResponse* response,
@@ -852,7 +812,8 @@ fn void build_the_response_head_into_the_buffer(
 	{
 		return;
 	}
-	String prebuilt_status_line = get_the_prebuilt_status_line(response.status);
+	int status = get_the_sendable_status(response.status);
+	String prebuilt_status_line = get_the_prebuilt_status_line(status);
 	if (prebuilt_status_line.len > 0)
 	{
 		head_buffer.append(prebuilt_status_line);
@@ -860,14 +821,18 @@ fn void build_the_response_head_into_the_buffer(
 	else
 	{
 		head_buffer.append(RESPONSE_STATUS_LINE_UNKNOWN_PREFIX_TEXT);
-		head_buffer.appendf("%d", response.status);
+		head_buffer.appendf("%d", status);
 		head_buffer.append(RESPONSE_STATUS_LINE_UNKNOWN_SUFFIX_TEXT);
 	}
 	foreach (&header_pair : response.header_pairs.array_view())
 	{
-		if (!check_if_the_header_text_is_writable(header_pair.name) || !check_if_the_header_text_is_writable(header_pair.header_value))
+		if (!check_if_the_header_is_writable(header_pair.name, header_pair.header_value))
 		{
-			io::eprintn("a response header carried CR, LF, or NUL — the header is skipped");
+			io::eprintn("a response header carried a control byte or an invalid name — the header is skipped");
+			continue;
+		}
+		if (check_if_the_header_is_framing(header_pair.name))
+		{
 			continue;
 		}
 		head_buffer.append(header_pair.name);
@@ -955,11 +920,7 @@ fn bool send_the_head_and_body_to_the_socket_before(
 			sz sent_total_byte_count = (sz)sent_byte_count_now;
 			if (sent_head_byte_count < head_bytes.len)
 			{
-				sz head_chunk_byte_count = head_bytes.len - sent_head_byte_count;
-				if (sent_total_byte_count < head_chunk_byte_count)
-				{
-					head_chunk_byte_count = sent_total_byte_count;
-				}
+				sz head_chunk_byte_count = min(head_bytes.len - sent_head_byte_count, sent_total_byte_count);
 				sent_head_byte_count = sent_head_byte_count + head_chunk_byte_count;
 				sent_total_byte_count = sent_total_byte_count - head_chunk_byte_count;
 			}

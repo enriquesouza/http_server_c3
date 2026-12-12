@@ -3,10 +3,13 @@ module foundation::http;
 
 import std::atomic;
 import std::core::ascii;
+import std::core::bitorder;
 import std::core::dstring;
+import std::core::mem;
 import std::core::string;
 import std::crypto::entropy;
 import std::encoding::hex;
+import std::math;
 
 
 const String MIDDLEWARE_ALLOW_METHODS_TEXT = "GET,POST,PUT,PATCH,DELETE,OPTIONS,QUERY";
@@ -60,10 +63,7 @@ fn String create_the_request_id()
         char[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT] seed_bytes;
         if (try entropy::fill(&seed_bytes))
         {
-            for (int byte_index = 0; byte_index <= MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT - 1; byte_index = byte_index + 1)
-            {
-                the_request_identity_boot_prefix_bytes[byte_index] = (char)seed_bytes[byte_index];
-            }
+            mem::copy(&the_request_identity_boot_prefix_bytes, &seed_bytes, MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT);
         }
         else
         {
@@ -73,35 +73,40 @@ fn String create_the_request_id()
     ulong request_sequence = the_request_identity_sequence.add(1) + 1;
 
     char[MIDDLEWARE_REQUEST_NUMBER_BYTE_COUNT] identity_bytes;
-    for (int byte_index = 0; byte_index <= MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT - 1; byte_index = byte_index + 1)
-    {
-        identity_bytes[byte_index] = (char)the_request_identity_boot_prefix_bytes[byte_index];
-    }
-    for (int byte_index = 0; byte_index <= 7; byte_index = byte_index + 1)
-    {
-        identity_bytes[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT + byte_index] = (char)((request_sequence >> (56 - byte_index * 8)) & 0xff);
-    }
+    mem::copy(&identity_bytes, &the_request_identity_boot_prefix_bytes, MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT);
+    bitorder::store_be(&identity_bytes[MIDDLEWARE_REQUEST_BOOT_PREFIX_BYTE_COUNT], request_sequence);
     return hex::tencode(identity_bytes[..]);
 }
 
 
 fn String write_the_log_safe(String text, sz maximum_byte_count) @private
 {
-    String bounded = text.len > maximum_byte_count ? text[:maximum_byte_count] : text;
-    DString safe_builder = dstring::temp();
-    foreach (text_byte : bounded)
+    String bounded = text[:math::min(text.len, maximum_byte_count)];
+    char[] safe_bytes = (char[])bounded.tcopy();
+    foreach (&safe_byte : safe_bytes)
     {
-        char current_byte = (char)text_byte;
-        safe_builder.appendf("%c", current_byte.is_cntrl() ? '_' : text_byte);
+        if (safe_byte.is_cntrl())
+        {
+            *safe_byte = '_';
+        }
     }
-    return safe_builder.str_view();
+    return (String)safe_bytes;
 }
 
 fn String compose_the_access_log_line(String request_identity, Request* request, int status, long duration_milliseconds) @private
 {
-    String identity = request_identity.len > 0 ? request_identity : "-";
-    String method_safe = write_the_log_safe(request != null ? request.method : "-", 63);
-    String path_safe = write_the_log_safe(request != null ? request.target_path : "-", 511);
+    String identity = "-";
+    if (request_identity.len > 0)
+    {
+        identity = request_identity;
+    }
+    String method_safe = "-";
+    String path_safe = "-";
+    if (request != null)
+    {
+        method_safe = write_the_log_safe(request.method, 63);
+        path_safe = write_the_log_safe(request.target_path, 511);
+    }
     return string::tformat("access request_id=%s method=%s path=%s status=%d duration_ms=%d", identity, method_safe, path_safe, status, duration_milliseconds);
 }
 
@@ -115,14 +120,9 @@ fn void write_the_access_log_line(String request_identity, Request* request, int
 }
 
 
-fn bool check_if_the_text_is_one_of_thes(String text, String[] texts) @private
-{
-    return array::contains(texts, text);
-}
-
 fn bool check_if_the_origin_is_allowed(String origin, String[] allowed_origins)
 {
-    return check_if_the_text_is_one_of_thes(origin, allowed_origins);
+    return array::contains(allowed_origins, origin);
 }
 
 fn void write_the_cors_headers_to_the_response(Request* request, HttpResponse* response, String[] allowed_origins, CorsResponseSeam seam)
@@ -145,6 +145,7 @@ fn void write_the_cors_headers_to_the_response(Request* request, HttpResponse* r
         if (allowed)
         {
             seam.write_the_header(response, "access-control-allow-origin", origin);
+            seam.write_the_header(response, "vary", "Origin");
         }
         return;
     }
@@ -167,4 +168,5 @@ fn void write_the_cors_headers_to_the_response(Request* request, HttpResponse* r
     seam.write_the_header(response, "access-control-allow-headers", MIDDLEWARE_ALLOW_HEADERS_TEXT);
     seam.write_the_header(response, "access-control-allow-origin", origin);
     seam.write_the_header(response, "access-control-max-age", MIDDLEWARE_ACCESS_CONTROL_MAX_AGE_TEXT);
+    seam.write_the_header(response, "vary", "Origin");
 }

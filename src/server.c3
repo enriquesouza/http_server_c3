@@ -12,8 +12,10 @@ import std::net::os;
 import std::net::tcp;
 import std::math;
 import std::os::env;
+import std::os::posix;
 import std::thread;
 import std::time;
+import std::time::clock;
 import libc;
 
 
@@ -39,25 +41,12 @@ struct PageBackingAllocator (Allocator)
     usz mapping_count;
 }
 
-fn int read_the_page_backing_anonymous_flag() @private
-{
-    $if env::DARWIN:
-        return 0x1000;
-    $endif
-    return 0x20;
-}
-
-fn usz round_the_page_backing_bytes(usz bytes) @private
-{
-    return (bytes + PAGE_BACKING_PAGE_BYTES - 1) / PAGE_BACKING_PAGE_BYTES * PAGE_BACKING_PAGE_BYTES;
-}
-
 fn void*? PageBackingAllocator.acquire(&self, sz size, AllocInitType init_type, sz alignment) @dynamic
 {
     (void)init_type;
     (void)alignment;
-    usz mapping_length = round_the_page_backing_bytes((usz)size + PAGE_BACKING_HEADER_BYTES);
-    void* base = mmap(null, mapping_length, PAGE_BACKING_PROT_READ_WRITE, PAGE_BACKING_MAP_PRIVATE | read_the_page_backing_anonymous_flag(), -1, 0);
+    usz mapping_length = (usz)mem::aligned_offset(size + (sz)PAGE_BACKING_HEADER_BYTES, (sz)PAGE_BACKING_PAGE_BYTES);
+    void* base = mmap(null, mapping_length, PAGE_BACKING_PROT_READ_WRITE, PAGE_BACKING_MAP_PRIVATE | posix::MAP_ANONYMOUS, -1, 0);
     if ((iptr)base == -1)
     {
         return mem::OUT_OF_MEMORY~;
@@ -217,10 +206,6 @@ fn sz write_the_socket_bytes(void* sink_context, String bytes)
 
 fn sz get_the_body_byte_count_cap_for_the_request(Request* request) @private
 {
-    if (request == null)
-    {
-        return SERVER_STANDARD_BODY_BYTE_COUNT;
-    }
     if (request.target_path.ends_with(SERVER_UPLOAD_BODY_PATH_TEXT))
     {
         return SERVER_UPLOAD_BODY_BYTE_COUNT;
@@ -232,17 +217,12 @@ fn sz get_the_body_byte_count_cap_for_the_request(Request* request) @private
     return SERVER_STANDARD_BODY_BYTE_COUNT;
 }
 
-fn void write_the_payload_too_large_response(HttpResponse* response) @private
-{
-    write_text_to_the_response(response, HTTP_STATUS_PAYLOAD_TOO_LARGE, "length limit exceeded");
-}
-
 fn void write_the_read_refusal_response(HttpResponse* response, RequestReader* reader) @private
 {
     switch (reader.last_refusal_kind)
     {
         case RequestRefusalKind.BODY_TOO_LARGE:
-            write_the_payload_too_large_response(response);
+            write_text_to_the_response(response, HTTP_STATUS_PAYLOAD_TOO_LARGE, "length limit exceeded");
             return;
         case RequestRefusalKind.REQUEST_LINE_TOO_LONG:
             write_text_to_the_response(response, 414, "URI Too Long");
@@ -267,50 +247,40 @@ fn void write_the_path_number_parse_failure_response(HttpResponse* response, Rou
     write_text_to_the_response(response, 400, string::tformat("Invalid URL: Cannot parse value at index %d with value `%s` to a `i64`", *route_match.path_number_parse_failure_parameter_index, *route_match.path_number_parse_failure_segment));
 }
 
-fn void append_the_method_token_to_the_allow(DString* allow_header, String method_token) @private
-{
-    if (allow_header.len() > 0)
-    {
-        allow_header.append(",");
-    }
-    allow_header.append(method_token);
-}
-
 fn void write_the_method_not_allowed_response(HttpResponse* response, RouteMatch* route_match) @private
 {
     write_the_status_line_to_the_response(response, 405);
-    if (array::contains(route_match.allowed_methods[:route_match.allowed_method_count], "QUERY"))
+    String[] allowed_methods = route_match.allowed_methods[:route_match.allowed_method_count];
+    if (array::contains(allowed_methods, "QUERY"))
     {
         write_the_header_to_the_response(response, "allow", "GET, QUERY, OPTIONS");
         return;
     }
-    DString allow_header = dstring::temp();
+    List{String} allow_tokens;
+    allow_tokens.tinit();
     String[2] precedences = { "PUT", "DELETE" };
     foreach (String precedence : precedences)
     {
-        foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+        if (array::contains(allowed_methods, precedence))
         {
-            if (method == precedence)
-            {
-                append_the_method_token_to_the_allow(&allow_header, precedence);
-            }
+            allow_tokens.push(precedence);
         }
     }
-    foreach (String method : route_match.allowed_methods[:route_match.allowed_method_count])
+    foreach (String method : allowed_methods)
     {
-        if (method == "PUT" || method == "DELETE")
+        if (array::contains(precedences, method))
         {
             continue;
         }
-        append_the_method_token_to_the_allow(&allow_header, method);
+        allow_tokens.push(method);
         if (method == "GET")
         {
-            append_the_method_token_to_the_allow(&allow_header, "HEAD");
+            allow_tokens.push("HEAD");
         }
     }
-    if (allow_header.len() > 0)
+    if (!allow_tokens.is_empty())
     {
-        write_the_header_to_the_response(response, "allow", allow_header.str_view());
+        write_the_header_to_the_response(response, "allow", string::tjoin(allow_tokens.array_view(), ","));
     }
 }
 
@@ -328,37 +298,37 @@ fn bool carries_the_response_a_status(HttpResponse* response) @private
     return response.status != 0;
 }
 
-fn bool append_the_body_bytes_to_the_response(HttpResponse* response, String bytes) @private
-{
-    response.body_buffer.append_bytes(bytes);
-    return true;
-}
-
 fn void write_the_information_line_to_the_log(String line) @private
 {
     io::eprintn(line);
 }
 
+CorsResponseSeam the_server_cors_seam = {
+    .write_the_header = &write_the_header_to_the_response,
+    .write_the_status = &write_the_status_line_to_the_response,
+    .carries_a_status = &carries_the_response_a_status,
+    .clear_the_body = &clear_the_body_of_the_response,
+};
 
-fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, String peer_address, DString* head_buffer) @private
+fn void route_the_request(Server* server, Request* request, HttpResponse* response, String peer_address) @private
 {
-    long started_milliseconds = get_the_monotonic_milliseconds();
-    HttpResponse* response = create_the_response();
-    String request_identity = create_the_request_id();
-    write_the_header_to_the_response(response, HTTP_REQUEST_NUMBER_HEADER, request_identity);
-    bool is_head_request = request.method == "HEAD";
-    CorsResponseSeam cors_seam;
-    cors_seam.write_the_header = &write_the_header_to_the_response;
-    cors_seam.write_the_status = &write_the_status_line_to_the_response;
-    cors_seam.carries_a_status = &carries_the_response_a_status;
-    cors_seam.clear_the_body = &clear_the_body_of_the_response;
-    StaticFileResponseSeam static_seam;
-    static_seam.write_the_header = &write_the_header_to_the_response;
-    static_seam.append_the_body_bytes = &append_the_body_bytes_to_the_response;
-    static_seam.write_the_status = &write_the_status_line_to_the_response;
-    static_seam.clear_the_body = &clear_the_body_of_the_response;
-    static_seam.write_the_photo_miss_envelope = &write_the_not_found_error_to_the_response;
     String[1] no_origins = { "" };
+    if (request.target_path.starts_with(HTTP_PHOTOS_PATH_PREFIX_TEXT))
+    {
+        if (request.method != "GET" && request.method != "HEAD")
+        {
+            write_the_status_line_to_the_response(response, 405);
+            write_the_header_to_the_response(response, "allow", "GET,HEAD");
+            return;
+        }
+        StaticFiles* static_files = null;
+        if (server.application_state != null)
+        {
+            static_files = server.application_state.static_files;
+        }
+        serve_the_static_file(static_files, request, response);
+        return;
+    }
     RouteMatch route_match;
     RouteHandler handler_function = find_the_route_for_the_request(server.router, request, &route_match);
     request.peer_address = peer_address;
@@ -367,53 +337,41 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
     {
         if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
         {
-            write_the_cors_headers_to_the_response(request, response, no_origins[:0], cors_seam);
+            write_the_cors_headers_to_the_response(request, response, no_origins[:0], the_server_cors_seam);
         }
+        return;
     }
-    else
+    if (route_match.kind == RouteMatchKind.METHOD_NOT_ALLOWED)
     {
-        if (request.target_path.starts_with(HTTP_PHOTOS_PATH_PREFIX_TEXT))
+        write_the_method_not_allowed_response(response, &route_match);
+    }
+    else if (handler_function == null)
+    {
+        write_the_status_line_to_the_response(response, 404);
+    }
+    else if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
+    {
+        if (route_match.path_number_parse_failure_segment != null)
         {
-            if (request.method != "GET" && !is_head_request)
-            {
-                write_the_status_line_to_the_response(response, 405);
-                write_the_header_to_the_response(response, "allow", "GET,HEAD");
-            }
-            else if (check_if_the_client_is_allowed_by_the_rate_limit(null, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
-            {
-                (void)serve_the_static_file(null, request, response, static_seam);
-            }
+            write_the_path_number_parse_failure_response(response, &route_match);
         }
         else
         {
-            if (route_match.kind == RouteMatchKind.METHOD_NOT_ALLOWED)
-            {
-                write_the_method_not_allowed_response(response, &route_match);
-            }
-            else if (handler_function == null)
-            {
-                write_the_status_line_to_the_response(response, 404);
-            }
-            else if (request.body_bytes.len > get_the_body_byte_count_cap_for_the_request(request))
-            {
-                write_the_payload_too_large_response(response);
-            }
-            else if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
-            {
-                if (route_match.path_number_parse_failure_segment != null)
-                {
-                    write_the_path_number_parse_failure_response(response, &route_match);
-                }
-                else
-                {
-                    handler_function(request, response, server.application_state);
-                    write_the_negotiated_body_to_the_response(request, response);
-                }
-            }
+            handler_function(request, response, server.application_state);
+            write_the_negotiated_body_to_the_response(request, response);
         }
-        write_the_cors_headers_to_the_response(request, response, no_origins[:0], cors_seam);
     }
-    if (is_head_request)
+    write_the_cors_headers_to_the_response(request, response, no_origins[:0], the_server_cors_seam);
+}
+
+fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, String peer_address, DString* head_buffer) @private
+{
+    Clock started_at = clock::now();
+    HttpResponse* response = create_the_response();
+    String request_identity = create_the_request_id();
+    write_the_header_to_the_response(response, HTTP_REQUEST_NUMBER_HEADER, request_identity);
+    route_the_request(server, request, response, peer_address);
+    if (request.method == "HEAD")
     {
         clear_the_body_of_the_response(response);
     }
@@ -425,7 +383,7 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
     bool was_sent = send_the_response_to_the_client_with_head_buffer(response, socket, server.is_development, head_buffer);
     if (server.access_log_enabled)
     {
-        write_the_access_log_line(request_identity, request, response.status, get_the_monotonic_milliseconds() - started_milliseconds, &write_the_information_line_to_the_log);
+        write_the_access_log_line(request_identity, request, response.status, started_at.to_now().to_ms(), &write_the_information_line_to_the_log);
     }
     dispose_the_response(response);
     return was_sent && request.keep_alive && !server.stop_is_requested.load();
@@ -448,14 +406,7 @@ fn void open_the_thread_arena(Allocator backing) @private
 
 fn void recycle_the_thread_arena() @private
 {
-    TempAllocator* thread_arena = allocators::top_temp;
-    if (thread_arena == null)
-    {
-        return;
-    }
-    allocators::current_temp = null;
-    allocators::top_temp = null;
-    thread_arena.free();
+    allocators::destroy_temp_allocators();
 }
 
 fn void serve_the_connection(Server* server, TcpSocket* socket) @private
@@ -473,6 +424,7 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
             (void)socket.close();
             return;
         }
+        reader.body_limit_fn = &get_the_body_byte_count_cap_for_the_request;
         DString head_buffer;
         head_buffer.init(mem);
         defer head_buffer.free();
@@ -481,7 +433,7 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
         {
             @pool()
             {
-                Request* request = read_the_request(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
+                Request* request = read_the_request(reader, SERVER_UPLOAD_BODY_BYTE_COUNT);
                 if (request == null)
                 {
                     if (reader.last_refusal_kind != RequestRefusalKind.NONE)
@@ -509,16 +461,18 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
 
 fn void take_note_of_the_active_socket(Server* server, NativeSocket socket_descriptor) @private
 {
-    server.active_sockets_mutex.lock();
-    server.active_sockets.push(socket_descriptor);
-    server.active_sockets_mutex.unlock();
+    server.active_sockets_mutex.@in_lock()
+    {
+        server.active_sockets.push(socket_descriptor);
+    };
 }
 
 fn void forget_the_active_socket(Server* server, NativeSocket socket_descriptor) @private
 {
-    server.active_sockets_mutex.lock();
-    (void)server.active_sockets.remove_first_item(socket_descriptor, unordered: true);
-    server.active_sockets_mutex.unlock();
+    server.active_sockets_mutex.@in_lock()
+    {
+        (void)server.active_sockets.remove_first_item(socket_descriptor, unordered: true);
+    };
 }
 
 
@@ -557,24 +511,18 @@ fn void run_the_accept_loop(void* context) @private
         Poll[1] listen_polls;
         listen_polls[0].socket = server.listen_socket.sock;
         listen_polls[0].events = PollSubscribe.ANY_READ;
-        if (try ready = net::poll(listen_polls[..], (Duration)SERVER_ACCEPT_POLL_MILLISECONDS * time::MS))
-        {
-            if (ready == 0)
-            {
-                sweep_the_released_pages_when_idle(server);
-                continue;
-            }
-        }
-        else
+        ulong? ready_count = net::poll(listen_polls[..], (Duration)SERVER_ACCEPT_POLL_MILLISECONDS * time::MS);
+        if (catch ready_count)
         {
             continue;
         }
-        TcpSocket accepted;
-        if (try accepted_socket = tcp::accept(&server.listen_socket))
+        if (ready_count == 0)
         {
-            accepted = accepted_socket;
+            sweep_the_released_pages_when_idle(server);
+            continue;
         }
-        else
+        TcpSocket? accepted = tcp::accept(&server.listen_socket);
+        if (catch accepted)
         {
             continue;
         }
@@ -600,11 +548,10 @@ fn void set_the_accepted_socket_options(TcpSocket* socket) @private
     CInt keep_alive_idle_seconds = SERVER_KEEP_ALIVE_IDLE_SECONDS;
     CInt keep_alive_interval_seconds = SERVER_KEEP_ALIVE_INTERVAL_SECONDS;
     CInt sol_socket_level = (CInt)net::os::SOL_SOCKET;
-    CInt so_keep_alive_option = (CInt)net::os::SO_KEEPALIVE;
     CInt so_receive_timeout_option = (CInt)net::os::SO_RCVTIMEO;
     CInt so_send_timeout_option = (CInt)net::os::SO_SNDTIMEO;
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_TCP_NODELAY_OPTION, &enable, (Socklen_t)CInt::size);
-    os::setsockopt(socket.sock, sol_socket_level, so_keep_alive_option, &enable, (Socklen_t)CInt::size);
+    (void)socket.set_keepalive(true);
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_IDLE_OPTION, &keep_alive_idle_seconds, (Socklen_t)CInt::size);
     os::setsockopt(socket.sock, SERVER_IPPROTO_TCP_LEVEL, SERVER_KEEP_ALIVE_INTERVAL_OPTION, &keep_alive_interval_seconds, (Socklen_t)CInt::size);
     ServerTimeval header_phase_timeout_value = { .seconds = SERVER_HEADER_PHASE_TIMEOUT_SECONDS, .microseconds = 0 };
@@ -682,7 +629,11 @@ fn String? read_the_bind_host_and_port(String bind, int* out_port_number) @priva
 
 fn int read_the_server_worker_count(ServerConfiguration* configuration) @private
 {
-    int configured_worker_count = configuration != null && configuration.worker_count >= WORKER_COUNT_MINIMUM ? configuration.worker_count : WORKER_COUNT_DEFAULT;
+    int configured_worker_count = WORKER_COUNT_DEFAULT;
+    if (configuration != null && configuration.worker_count >= WORKER_COUNT_MINIMUM)
+    {
+        configured_worker_count = configuration.worker_count;
+    }
     if (try environment_value = env::tget_var(WORKER_COUNT_ENVIRONMENT_NAME))
     {
         if (try parsed_worker_count = read_the_whole_number_from_the_text_span(environment_value))
@@ -772,10 +723,10 @@ fn void stop_the_server(Server* server)
         return;
     }
     server.stop_is_requested.store(true);
-    long drain_started_milliseconds = get_the_monotonic_milliseconds();
+    Clock drain_started = clock::now();
     while (server.open_request_count.load() > 0)
     {
-        if (get_the_monotonic_milliseconds() - drain_started_milliseconds >= SERVER_DRAIN_LIMIT_MILLISECONDS)
+        if (drain_started.to_now().to_ms() >= SERVER_DRAIN_LIMIT_MILLISECONDS)
         {
             io::eprintn("drain deadline reached — closing with requests still in flight");
             break;

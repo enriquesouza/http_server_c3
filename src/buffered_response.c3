@@ -25,7 +25,10 @@ fn String render_the_error_envelope(String message)
 
 fn String? create_the_envelope_with_markers(String result_json, bool there_are_more_results, long count_total, long save_changes_result)
 {
-    String* result_slot = result_json.len > 0 ? &result_json : null;
-    Envelope envelope = { .result = result_slot, .has_more = there_are_more_results, .count_total = count_total, .save_changes_result = save_changes_result, .type = "" };
+    Envelope envelope = { .has_more = there_are_more_results, .count_total = count_total, .save_changes_result = save_changes_result, .type = "" };
+    if (result_json.len > 0)
+    {
+        envelope.result = &result_json;
+    }
     return render_the_envelope(&envelope);
 }

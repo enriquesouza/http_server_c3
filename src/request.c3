@@ -7,6 +7,8 @@ import std::core::types;
 import std::core::mem;
 import std::collections::list;
 import std::math;
+import std::net::url;
+import std::time;
 import std::time::clock;
 import json_c3;
 
@@ -39,7 +41,9 @@ const String REQUEST_HEADER_NAME_TRANSFER_ENCODING = "transfer-encoding";
 
 const AsciiCharset REQUEST_OWS_SET = ascii::@create_set(" \t");
 
-const long THE_INT64_MINIMUM = -9223372036854775807L - 1;
+const AsciiCharset REQUEST_TOKEN_SET = ascii::@create_set("!#$%&'*+-.^_`|~0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz");
+
+const String REQUEST_HEADER_NAME_HOST = "host";
 
 const long THE_CHUNK_SIZE_SANITY_BOUND = ((long)1) << 56;
 
@@ -103,11 +107,14 @@ alias ByteSourceFn = fn sz(void* source_context, char[] destination, long maximu
 
 alias ByteSinkFn = fn sz(void* sink_context, String bytes);
 
+alias BodyLimitFn = fn sz(Request* request);
+
 struct RequestReader
 {
 	void* source_context;
 	ByteSourceFn source_read_fn;
 	ByteSinkFn continue_write_fn;
+	BodyLimitFn body_limit_fn;
 
 	List{char} pending_buffer;
 	sz consumed_byte_count;
@@ -129,7 +136,7 @@ enum BodyReadOutcome : int
 
 fn long get_the_monotonic_milliseconds() @private
 {
-	return (long)(clock::now() / 1_000_000);
+	return ((NanoDuration)clock::now()).to_ms();
 }
 
 
@@ -139,6 +146,7 @@ fn RequestReader* create_the_request_reader(void* source_context, ByteSourceFn s
 	reader.source_context = source_context;
 	reader.source_read_fn = source_read_fn;
 	reader.continue_write_fn = continue_write_fn;
+	reader.body_limit_fn = null;
 	reader.pending_buffer.init(mem);
 	reader.consumed_byte_count = 0;
 	reader.phase_started_milliseconds = 0;
@@ -255,58 +263,66 @@ fn int wait_for_the_request_line_start(RequestReader* reader) @private
 	{
 		return 1;
 	}
-	return receive_result == -2 ? 0 : -1;
+	if (receive_result == -2)
+	{
+		return 0;
+	}
+	return -1;
 }
 
 fn long read_the_header_section(RequestReader* reader) @private
 {
 	arm_the_read_phase(reader, REQUEST_HEADER_DEADLINE_MILLISECONDS);
+	defer disarm_the_read_phase(reader);
+	sz section_start_index = reader.consumed_byte_count;
+	sz scan_start_index = section_start_index;
 	while (true)
 	{
-		sz section_end_index;
-		if (try found_section_end = ((String)reader.pending_buffer.array_view()).index_of("\r\n\r\n"))
+		String stored_bytes = (String)reader.pending_buffer.array_view();
+		if (try found_offset = stored_bytes[scan_start_index..].index_of("\r\n\r\n"))
 		{
-			sz request_line_end_index;
-			if (try found_request_line_end = ((String)reader.pending_buffer.array_view()).index_of_char_from(
-				'\r',
-				reader.consumed_byte_count
-			))
+			sz section_end_index = scan_start_index + found_offset;
+			sz request_line_end_index = stored_bytes.index_of_char_from('\r', section_start_index) ?? section_end_index;
+			if (request_line_end_index - section_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 			{
-				if ((found_request_line_end - reader.consumed_byte_count) > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
-				{
-					reader.last_refusal_kind = RequestRefusalKind.REQUEST_LINE_TOO_LONG;
-					disarm_the_read_phase(reader);
-					return -3;
-				}
+				reader.last_refusal_kind = RequestRefusalKind.REQUEST_LINE_TOO_LONG;
+				return -3;
 			}
-			if ((found_section_end - reader.consumed_byte_count) > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
+			if (section_end_index - section_start_index > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
 			{
 				reader.last_refusal_kind = RequestRefusalKind.HEADER_SECTION_TOO_LARGE;
-				disarm_the_read_phase(reader);
 				return -4;
 			}
-			disarm_the_read_phase(reader);
-			return (long)found_section_end;
+			return (long)section_end_index;
 		}
-		sz stored_byte_count = (sz)reader.pending_buffer.len();
-		if (stored_byte_count - reader.consumed_byte_count > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
+		if (stored_bytes.len - section_start_index > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
 		{
 			reader.last_refusal_kind = RequestRefusalKind.HEADER_SECTION_TOO_LARGE;
-			disarm_the_read_phase(reader);
 			return -4;
+		}
+		if (stored_bytes.len > scan_start_index + 3)
+		{
+			scan_start_index = stored_bytes.len - 3;
 		}
 		int receive_result = receive_once_into_the_buffer(reader);
 		if (receive_result == -2)
 		{
-			disarm_the_read_phase(reader);
 			return -2;
 		}
 		if (receive_result != 1)
 		{
-			disarm_the_read_phase(reader);
 			return -1;
 		}
 	}
+}
+
+fn bool check_if_the_text_is_a_token(String text) @private
+{
+	if (text.len == 0)
+	{
+		return false;
+	}
+	return array::@all(text, fn bool (char text_byte, sz index) => REQUEST_TOKEN_SET.contains(text_byte));
 }
 
 fn bool check_if_the_header_section_carries_no_stray_control_byte(String section_bytes) @private
@@ -342,43 +358,32 @@ fn bool check_if_the_header_section_carries_no_stray_control_byte(String section
 }
 
 
-fn String copy_the_head_into_the_pool(String section_bytes) @private
-{
-	return section_bytes.tcopy();
-}
-
 fn bool parse_the_request_line(Request* request, String request_line) @private
 {
-	sz first_space_index;
-	if (try found_first_space = request_line.index_of_char(' '))
-	{
-		if (found_first_space == 0)
-		{
-			return false;
-		}
-		first_space_index = found_first_space;
-	}
-	else
+	String[3] parts;
+	String[]? split_parts = request_line.split_to_buffer(" ", parts[0..]);
+	if (catch split_parts)
 	{
 		return false;
 	}
-	sz second_space_index;
-	if (try found_second_space = request_line.index_of_char_from(' ', first_space_index + 1))
-	{
-		second_space_index = found_second_space;
-	}
-	else
+	if (split_parts.len != 3)
 	{
 		return false;
 	}
-	String version = request_line[second_space_index + 1..];
+	String method = split_parts[0];
+	String target = split_parts[1];
+	String version = split_parts[2];
+	if (!check_if_the_text_is_a_token(method))
+	{
+		return false;
+	}
 	if (version != "HTTP/1.0" && version != "HTTP/1.1")
 	{
 		return false;
 	}
-	request.method = request_line[:first_space_index];
+	request.method = method;
 	request.http_version = version;
-	return true;
+	return parse_the_request_target(request, target);
 }
 
 fn int split_the_path_into_segments(String path, String[] segments) @private
@@ -388,23 +393,17 @@ fn int split_the_path_into_segments(String path, String[] segments) @private
 	{
 		return 0;
 	}
-	int segment_count = 0;
-	Splitter segment_splitter = trimmed_path.tokenize_all("/");
-	while (try String segment = segment_splitter.next())
+	String[]? split_segments = trimmed_path.split_to_buffer("/", segments);
+	if (catch split_segments)
 	{
-		if (segment_count >= segments.len)
-		{
-			return segment_count;
-		}
-		segments[segment_count] = segment;
-		segment_count = segment_count + 1;
+		return -1;
 	}
-	return segment_count;
+	return (int)split_segments.len;
 }
 
 fn bool parse_the_request_target(Request* request, String target)
 {
-	if (target.len == 0 || target[0] != '/')
+	if (!target.starts_with("/") || !array::@all(target, fn bool (char target_byte, sz index) => target_byte.is_graph()))
 	{
 		return false;
 	}
@@ -418,18 +417,19 @@ fn bool parse_the_request_target(Request* request, String target)
 		request.target_path = target;
 		request.query_string = "";
 	}
-	request.path_part_count = split_the_path_into_segments(request.target_path, request.path_parts[0..]);
+	int path_part_count = split_the_path_into_segments(request.target_path, request.path_parts[0..]);
+	if (path_part_count < 0)
+	{
+		return false;
+	}
+	request.path_part_count = path_part_count;
 	return true;
 }
 
 fn bool append_the_header(Request* request, HeaderPair[] header_pair_block, String name, String raw_value) @private
 {
 	String header_value = raw_value.trim_charset(REQUEST_OWS_SET);
-	if (name.len == 0)
-	{
-		return false;
-	}
-	if (name.contains_char(' ') || name.contains_char('\t'))
+	if (!check_if_the_text_is_a_token(name))
 	{
 		return false;
 	}
@@ -442,22 +442,35 @@ fn bool append_the_header(Request* request, HeaderPair[] header_pair_block, Stri
 	return true;
 }
 
-fn bool check_if_the_framing_headers_are_not_repeated(Request* request) @private
+fn int count_the_header(Request* request, String name) @private
 {
-	int content_length_count    = 0;
-	int transfer_encoding_count = 0;
+	int header_count = 0;
 	foreach (header_pair : request.header_pairs)
 	{
-		if (header_pair.name.compare_to_ignore_case(REQUEST_HEADER_NAME_CONTENT_LENGTH) == 0)
+		if (header_pair.name.compare_to_ignore_case(name) == 0)
 		{
-			content_length_count = content_length_count + 1;
-		}
-		else if (header_pair.name.compare_to_ignore_case(REQUEST_HEADER_NAME_TRANSFER_ENCODING) == 0)
-		{
-			transfer_encoding_count = transfer_encoding_count + 1;
+			header_count = header_count + 1;
 		}
 	}
-	return content_length_count <= 1 && transfer_encoding_count <= 1;
+	return header_count;
+}
+
+fn bool check_if_the_singleton_headers_are_valid(Request* request) @private
+{
+	if (count_the_header(request, REQUEST_HEADER_NAME_CONTENT_LENGTH) > 1)
+	{
+		return false;
+	}
+	if (count_the_header(request, REQUEST_HEADER_NAME_TRANSFER_ENCODING) > 1)
+	{
+		return false;
+	}
+	int host_count = count_the_header(request, REQUEST_HEADER_NAME_HOST);
+	if (host_count > 1)
+	{
+		return false;
+	}
+	return host_count == 1 || request.http_version == "HTTP/1.0";
 }
 
 fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block, String head, sz line_start_index) @private
@@ -542,32 +555,9 @@ fn bool parse_the_head_of_the_request(RequestReader* reader, Request* request, s
 	{
 		return false;
 	}
-	String head                  = copy_the_head_into_the_pool(section_bytes);
-	sz request_line_end_index       = head.index_of_char('\r') ?? head.len;
-	String request_line           = head[:request_line_end_index];
-	if (!parse_the_request_line(request, request_line))
-	{
-		return false;
-	}
-	sz first_space_index;
-	sz last_space_index;
-	if (try found_first = request_line.index_of_char(' '))
-	{
-		first_space_index = found_first;
-	}
-	else
-	{
-		return false;
-	}
-	if (try found_last = request_line.rindex_of_char(' '))
-	{
-		last_space_index = found_last;
-	}
-	else
-	{
-		return false;
-	}
-	if (!parse_the_request_target(request, request_line[first_space_index + 1..last_space_index - 1]))
+	String head = section_bytes.tcopy();
+	sz request_line_end_index = head.index_of_char('\r') ?? head.len;
+	if (!parse_the_request_line(request, head[:request_line_end_index]))
 	{
 		return false;
 	}
@@ -577,7 +567,7 @@ fn bool parse_the_head_of_the_request(RequestReader* reader, Request* request, s
 	{
 		return false;
 	}
-	if (!check_if_the_framing_headers_are_not_repeated(request))
+	if (!check_if_the_singleton_headers_are_valid(request))
 	{
 		return false;
 	}
@@ -604,27 +594,47 @@ fn String get_the_header(Request* request, String name)
 
 fn String get_the_path(Request* request)
 {
-	return request != null ? request.target_path : "";
+	if (request == null)
+	{
+		return "";
+	}
+	return request.target_path;
 }
 
 fn String get_the_query_string(Request* request)
 {
-	return request != null ? request.query_string : "";
+	if (request == null)
+	{
+		return "";
+	}
+	return request.query_string;
 }
 
 fn String get_the_method(Request* request)
 {
-	return request != null ? request.method : "";
+	if (request == null)
+	{
+		return "";
+	}
+	return request.method;
 }
 
 fn String get_the_protocol(Request* request)
 {
-	return request != null ? request.http_version : "";
+	if (request == null)
+	{
+		return "";
+	}
+	return request.http_version;
 }
 
 fn String get_the_body(Request* request)
 {
-	return request != null ? (String)request.body_bytes : "";
+	if (request == null)
+	{
+		return "";
+	}
+	return (String)request.body_bytes;
 }
 
 fn String get_the_content_type(Request* request)
@@ -679,31 +689,40 @@ fn long parse_the_content_length(String content_length_value) @private
 	{
 		return -1;
 	}
-	foreach (content_length_byte : content_length_value)
+	if (!array::@all(content_length_value, fn bool (char content_length_byte, sz index) => content_length_byte.is_digit()))
 	{
-		if (!content_length_byte.is_digit())
-		{
-			return -1;
-		}
+		return -1;
 	}
-	return read_the_whole_number_from_the_text_span(content_length_value) ?? -1;
+	return content_length_value.to_long() ?? -1;
 }
 
 fn long parse_the_chunk_size(String chunk_size_line) @private
 {
-	long parsed_size = 0;
-	sz digit_index   = 0;
-	while (digit_index < chunk_size_line.len && chunk_size_line[digit_index] != ';')
+	sz digit_index = chunk_size_line.index_of_char(';') ?? chunk_size_line.len;
+	if (digit_index == 0)
 	{
-		char chunk_digit_byte = chunk_size_line[digit_index];
-		if (!chunk_digit_byte.is_xdigit() || parsed_size > THE_CHUNK_SIZE_SANITY_BOUND)
-		{
-			return -1;
-		}
-		parsed_size = parsed_size * 16 + (long)chunk_digit_byte.from_hex();
-		digit_index = digit_index + 1;
+		return -1;
 	}
-	return digit_index == 0 ? -1 : parsed_size;
+	String hex_span = chunk_size_line[:digit_index];
+	if (!array::@all(hex_span, fn bool (char chunk_digit_byte, sz index) => chunk_digit_byte.is_xdigit()))
+	{
+		return -1;
+	}
+	long? maybe_size = hex_span.to_long(16);
+	if (catch maybe_size)
+	{
+		return -1;
+	}
+	long parsed_size = maybe_size;
+	if ((parsed_size >> 4) > THE_CHUNK_SIZE_SANITY_BOUND)
+	{
+		return -1;
+	}
+	if (array::@any(chunk_size_line[digit_index..], fn bool (char extension_byte, sz index) => extension_byte != '\t' && extension_byte.is_cntrl()))
+	{
+		return -1;
+	}
+	return parsed_size;
 }
 
 fn long read_the_line_end(RequestReader* reader, sz start_index, sz line_start_index) @private
@@ -753,6 +772,10 @@ fn long take_the_line(RequestReader* reader, sz start_index, String* out_line) @
 		return -1;
 	}
 	String stored_bytes = (String)reader.pending_buffer.array_view();
+	if (stored_bytes[(sz)line_end_index + 1] != '\n')
+	{
+		return -1;
+	}
 	*out_line = stored_bytes[start_index:(sz)line_end_index - start_index].tcopy();
 	return line_end_index + 2;
 }
@@ -788,7 +811,11 @@ fn BodyReadOutcome refuse_the_body_read_failure(RequestReader* reader) @private
 {
 	long remaining_milliseconds = get_the_remaining_phase_milliseconds(reader);
 	disarm_the_read_phase(reader);
-	return remaining_milliseconds > 0 ? BodyReadOutcome.MALFORMED : BodyReadOutcome.TIMED_OUT;
+	if (remaining_milliseconds > 0)
+	{
+		return BodyReadOutcome.MALFORMED;
+	}
+	return BodyReadOutcome.TIMED_OUT;
 }
 
 fn BodyReadOutcome read_the_body_with_the_content_length(
@@ -807,6 +834,10 @@ fn BodyReadOutcome read_the_body_with_the_content_length(
 	if ((ulong)content_length > (ulong)maximum_body_byte_count)
 	{
 		return BodyReadOutcome.TOO_LARGE;
+	}
+	if (content_length > 0)
+	{
+		write_the_continue_expectation(reader, request);
 	}
 	arm_the_body_phase(reader, (sz)content_length);
 	if (!refill_until_the_buffer_holds(reader, body_start_index + (sz)content_length))
@@ -886,6 +917,11 @@ fn BodyReadOutcome read_the_chunked_body(
 		{
 			break;
 		}
+		if (!check_if_the_header_section_carries_no_stray_control_byte(trailer_line))
+		{
+			disarm_the_read_phase(reader);
+			return BodyReadOutcome.MALFORMED;
+		}
 		trailer_line_count = trailer_line_count + 1;
 		trailer_byte_total_count = trailer_byte_total_count + trailer_line.len;
 		if (trailer_byte_total_count > REQUEST_MAXIMUM_TRAILER_SECTION_BYTE_COUNT)
@@ -899,7 +935,8 @@ fn BodyReadOutcome read_the_chunked_body(
 			return BodyReadOutcome.MALFORMED;
 		}
 	}
-	request.body_bytes = ((String)reassembled_body_buffer.array_view())[:reassembled_body_buffer.len()].tcopy();
+	disarm_the_read_phase(reader);
+	request.body_bytes = reassembled_body_buffer.to_tarray();
 	reader.consumed_byte_count = next_chunk_index;
 	return BodyReadOutcome.OK;
 }
@@ -911,23 +948,24 @@ fn BodyReadOutcome read_the_message_body(
 	sz body_start_index
 ) @private
 {
-	String transfer_encoding = get_the_header(request, REQUEST_HEADER_NAME_TRANSFER_ENCODING);
-	String content_length    = get_the_header(request, REQUEST_HEADER_NAME_CONTENT_LENGTH);
-	if (transfer_encoding.len > 0)
+	bool has_transfer_encoding = count_the_header(request, REQUEST_HEADER_NAME_TRANSFER_ENCODING) > 0;
+	bool has_content_length = count_the_header(request, REQUEST_HEADER_NAME_CONTENT_LENGTH) > 0;
+	if (has_transfer_encoding)
 	{
-		if (content_length.len > 0)
+		if (has_content_length || request.http_version != "HTTP/1.1")
 		{
 			return BodyReadOutcome.MALFORMED;
 		}
-		if (!check_if_the_list_carries_the_token(transfer_encoding, "chunked"))
+		if (get_the_header(request, REQUEST_HEADER_NAME_TRANSFER_ENCODING).compare_to_ignore_case("chunked") != 0)
 		{
 			return BodyReadOutcome.MALFORMED;
 		}
+		write_the_continue_expectation(reader, request);
 		return read_the_chunked_body(reader, request, body_start_index, maximum_body_byte_count);
 	}
-	if (content_length.len > 0)
+	if (has_content_length)
 	{
-		return read_the_body_with_the_content_length(reader, request, body_start_index, maximum_body_byte_count, content_length);
+		return read_the_body_with_the_content_length(reader, request, body_start_index, maximum_body_byte_count, get_the_header(request, REQUEST_HEADER_NAME_CONTENT_LENGTH));
 	}
 	request.body_bytes = "";
 	reader.consumed_byte_count = body_start_index;
@@ -950,17 +988,6 @@ fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 	Request* request = mem::tnew(Request);
 	request.query = { .request = request };
 	request.arena = tmem;
-	request.method = "";
-	request.target_path = "";
-	request.query_string = "";
-	request.http_version = "";
-	request.body_bytes = "";
-	request.keep_alive = false;
-	request.decoded_query_pairs_are_ready = false;
-	request.path_part_count = 0;
-	request.route_value_count = 0;
-	request.peer_address = "";
-	request.trusts_the_forwarded_name = false;
 	long section_end_index = read_the_header_section(reader);
 	if (section_end_index == -3 || section_end_index == -4)
 	{
@@ -979,8 +1006,12 @@ fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 	{
 		return null;
 	}
-	write_the_continue_expectation(reader, request);
-	BodyReadOutcome outcome = read_the_message_body(reader, request, maximum_body_byte_count, (sz)section_end_index + 4);
+	sz body_limit = maximum_body_byte_count;
+	if (reader.body_limit_fn != null)
+	{
+		body_limit = min(body_limit, reader.body_limit_fn(request));
+	}
+	BodyReadOutcome outcome = read_the_message_body(reader, request, body_limit, (sz)section_end_index + 4);
 	if (outcome == BodyReadOutcome.TOO_LARGE)
 	{
 		reader.last_refusal_kind = RequestRefusalKind.BODY_TOO_LARGE;
@@ -999,49 +1030,26 @@ fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 }
 
 
-fn ulong? read_the_digits_from_the_span(String digit, ulong maximum_value) @private
-{
-	ulong accumulated = 0;
-	foreach (digit_byte : digit)
-	{
-		if (!digit_byte.is_digit())
-		{
-			return REQUEST_ABSENT~;
-		}
-		ulong digit_number = (ulong)(digit_byte - '0');
-		if (accumulated > (maximum_value - digit_number) / 10)
-		{
-			return REQUEST_ABSENT~;
-		}
-		accumulated = accumulated * 10 + digit_number;
-	}
-	return accumulated;
-}
-
 fn long? read_the_whole_number_from_the_text_span(String text) @private
 {
-	if (text.len == 0)
+	String digit_run = text;
+	if (text.len > 0 && (text[0] == '+' || text[0] == '-'))
+	{
+		digit_run = text[1..];
+	}
+	if (digit_run.len == 0)
 	{
 		return REQUEST_ABSENT~;
 	}
-	bool is_negative    = text[0] == '-';
-	sz first_digit_index = (text[0] == '+' || is_negative) ? 1 : 0;
-	if (first_digit_index >= text.len)
+	if (!array::@all(digit_run, fn bool (char digit_byte, sz index) => digit_byte.is_digit()))
 	{
 		return REQUEST_ABSENT~;
 	}
-	ulong maximum_value = is_negative ? 9223372036854775808UL : 9223372036854775807UL;
-	ulong? digit_run_value = read_the_digits_from_the_span(text[first_digit_index..], maximum_value);
-	if (catch digit_run_value)
+	if (try whole_number = text.to_long())
 	{
-		return REQUEST_ABSENT~;
+		return whole_number;
 	}
-	ulong accumulated = digit_run_value;
-	if (is_negative)
-	{
-		return accumulated == 9223372036854775808UL ? THE_INT64_MINIMUM : -(long)accumulated;
-	}
-	return (long)accumulated;
+	return REQUEST_ABSENT~;
 }
 
 
@@ -1051,28 +1059,11 @@ fn String decode_the_form_text_span(String span) @private
 	{
 		return "";
 	}
-	char[] decoded_bytes = mem::talloc_array(char, span.len);
-	sz read_index        = 0;
-	sz write_index       = 0;
-	while (read_index < span.len)
+	if (try decoded = url::tdecode(span, url::UrlEncodingMode.QUERY))
 	{
-		char raw_byte = span[read_index];
-		if (raw_byte == '+')
-		{
-			decoded_bytes[write_index++] = ' ';
-			read_index++;
-			continue;
-		}
-		if (raw_byte == '%' && read_index + 2 < span.len && span[read_index + 1].is_xdigit() && span[read_index + 2].is_xdigit())
-		{
-			decoded_bytes[write_index++] = (char)((long)span[read_index + 1].from_hex() * 16 + (long)span[read_index + 2].from_hex());
-			read_index = read_index + 3;
-			continue;
-		}
-		decoded_bytes[write_index++] = raw_byte;
-		read_index++;
+		return decoded;
 	}
-	return (String)decoded_bytes[:write_index];
+	return "";
 }
 
 

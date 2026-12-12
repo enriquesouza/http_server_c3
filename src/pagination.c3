@@ -29,7 +29,11 @@ const String PAGINATION_INTERNAL_ERROR_REASON_TEXT = "An error occurred.";
 fn long keep_the_result_limit_within_range(long requested_limit, long default_limit, long maximum_limit, bool has_requested_limit)
 {
 	long ceiling_limit = math::max(maximum_limit, 1L);
-	long chosen_limit  = has_requested_limit ? requested_limit : default_limit;
+	long chosen_limit  = default_limit;
+	if (has_requested_limit)
+	{
+		chosen_limit = requested_limit;
+	}
 	return math::clamp(chosen_limit, 1L, ceiling_limit);
 }
 
@@ -51,8 +55,7 @@ fn String? create_the_list_envelope_with_save_marker(
 	{
 		return PAGINATION_ENVELOPE_REFUSED~;
 	}
-	String items_json_for_envelope = items_json.len > 0 ? items_json : "";
-	return render_the_envelope(items_json_for_envelope, there_are_more_results, count_total, save_changes_result);
+	return render_the_envelope(items_json, there_are_more_results, count_total, save_changes_result);
 }
 
 fn String? create_the_list_envelope(

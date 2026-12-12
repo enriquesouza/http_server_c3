@@ -198,6 +198,12 @@ fn bool register_on_the_router(
 	route_row.rate_limiter = rate_limiter;
 	String[REQUEST_MAXIMUM_PATH_PART_COUNT] split_segments;
 	int split_segment_count = split_the_path_into_segments(route_row.pattern, split_segments[0..]);
+	if (split_segment_count < 0)
+	{
+		route_row.method.free(mem);
+		route_row.pattern.free(mem);
+		return false;
+	}
 	route_row.pattern_segment_count = split_segment_count;
 	int literal_segment_count = 0;
 	foreach (segment_index, segment : split_segments[:split_segment_count])

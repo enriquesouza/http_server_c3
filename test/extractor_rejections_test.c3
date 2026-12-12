@@ -1,12 +1,9 @@
 module foundation::http;
 
-import std::collections::object;
 import std::core::string;
 
 int the_recorded_rejection_status_for_the_test = 0;
 String the_recorded_rejection_text_for_the_test;
-int the_recorded_invalid_envelope_count_for_the_test = 0;
-String the_recorded_invalid_envelope_message_for_the_test;
 
 fn void record_the_rejection_text(HttpResponse* response, int status, String text)
 {
@@ -14,18 +11,10 @@ fn void record_the_rejection_text(HttpResponse* response, int status, String tex
 	the_recorded_rejection_text_for_the_test = text;
 }
 
-fn void record_the_invalid_envelope(HttpResponse* response, String frozen_message)
-{
-	the_recorded_invalid_envelope_count_for_the_test = the_recorded_invalid_envelope_count_for_the_test + 1;
-	the_recorded_invalid_envelope_message_for_the_test = frozen_message;
-}
-
 fn void reset_the_extractor_recording()
 {
 	the_recorded_rejection_status_for_the_test = 0;
 	the_recorded_rejection_text_for_the_test = "";
-	the_recorded_invalid_envelope_count_for_the_test = 0;
-	the_recorded_invalid_envelope_message_for_the_test = "";
 }
 
 fn void answersTheMissingFieldRejection() @test
@@ -63,36 +52,15 @@ fn void namesTheFirstMissingFieldInOrder() @test
 		HttpResponse scratch_response = {};
 		String[3] required_field_texts = { "check_in_date", "listing_id", "client_id" };
 
-		if (try body_document = parse_the_json_body_document("{\"a\":1}"))
-		{
-			assert(check_and_write_the_first_missing_body_field_rejection(body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
-		}
-		else
-		{
-			assert(false, "the body parses");
-		}
-		assert(the_recorded_rejection_text_for_the_test.contains("missing field `check_in_date`"), "the first missing field in order");
+		assert(check_and_write_the_first_missing_body_field_rejection("{\"a\":1}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		assert(the_recorded_rejection_text_for_the_test == "Json deserialize error: missing field `check_in_date` at line 1 column 7", "the first missing field in order, at the end of the body");
 
 		reset_the_extractor_recording();
-		if (try null_body_document = parse_the_json_body_document("{\"check_in_date\":null}"))
-		{
-			assert(check_and_write_the_first_missing_body_field_rejection(null_body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
-		}
-		else
-		{
-			assert(false, "the null-body parses");
-		}
+		assert(check_and_write_the_first_missing_body_field_rejection("{\"check_in_date\":null}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
 		assert(the_recorded_rejection_text_for_the_test.contains("missing field `listing_id`"), "null steps to the next absent");
 
 		reset_the_extractor_recording();
-		if (try full_body_document = parse_the_json_body_document("{\"check_in_date\":1,\"listing_id\":2,\"client_id\":3}"))
-		{
-			assert(!check_and_write_the_first_missing_body_field_rejection(full_body_document, "{}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
-		}
-		else
-		{
-			assert(false, "the full body parses");
-		}
+		assert(!check_and_write_the_first_missing_body_field_rejection("{\"check_in_date\":1,\"listing_id\":2,\"client_id\":3}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
 		assert(the_recorded_rejection_status_for_the_test == 0, "no status rode the passing walk");
 	};
 }
@@ -158,8 +126,8 @@ fn void letsInWindowIntegersThrough() @test
 
 		Request minimum_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "page=-9223372036854775808", .http_version = "HTTP/1.1" };
 		long minimum_value = 0;
-		assert(!check_and_write_the_query_integer_parse_rejection(&minimum_request, "page", THE_INT64_MINIMUM, 5, &minimum_value, &scratch_response, &record_the_rejection_text), "the INT64_MIN magnitude parses");
-		assert(minimum_value == THE_INT64_MINIMUM, "the one magnitude without a positive twin lands whole");
+		assert(!check_and_write_the_query_integer_parse_rejection(&minimum_request, "page", long::min, 5, &minimum_value, &scratch_response, &record_the_rejection_text), "the INT64_MIN magnitude parses");
+		assert(minimum_value == long::min, "the one magnitude without a positive twin lands whole");
 	};
 }
 
@@ -173,30 +141,5 @@ fn void theAbsentParameterLeavesTheDefault() @test
 		long number_value = 77;
 		assert(!check_and_write_the_query_integer_parse_rejection(&request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the absent parameter passes");
 		assert(number_value == 77, "the caller's default stands");
-	};
-}
-
-fn void readTheBodyDocumentOrWritesItsRejection() @test
-{
-	@pool()
-	{
-		reset_the_extractor_recording();
-		HttpResponse scratch_response = {};
-
-		Request good_request = { .method = "POST", .target_path = "/br/api/bookings", .http_version = "HTTP/1.1" };
-		char[13] good_body_bytes = { '{', '"', 'a', '"', ':', '1', ',', '"', 'b', '"', ':', '2', '}' };
-		good_request.body_bytes = good_body_bytes[..];
-		Object*? body_document = read_the_body_document_or_write_the_rejection(&good_request, &scratch_response, &record_the_invalid_envelope);
-		assert(@ok(body_document), "the good body parses");
-		assert(the_recorded_invalid_envelope_count_for_the_test == 0, "nothing writes on the good body");
-
-		reset_the_extractor_recording();
-		Request bad_request = { .method = "POST", .target_path = "/br/api/bookings", .http_version = "HTTP/1.1" };
-		char[9] bad_body_bytes = { '{', '"', 'a', '"', ':', '1', ',', '}', ' ' };
-		bad_request.body_bytes = bad_body_bytes[..];
-		Object*? failed_document = read_the_body_document_or_write_the_rejection(&bad_request, &scratch_response, &record_the_invalid_envelope);
-		assert(!@ok(failed_document), "the bad body refuses");
-		assert(the_recorded_invalid_envelope_count_for_the_test == 1, "the invalid envelope writes");
-		assert(the_recorded_invalid_envelope_message_for_the_test == EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT, "the frozen body-parse message");
 	};
 }
