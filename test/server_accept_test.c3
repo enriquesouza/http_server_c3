@@ -77,7 +77,7 @@ fn void theAcceptLoopKeepsAcceptingAfterATaskRefusal() @test
 	server.listen_socket = listener;
 	server.is_development = true;
 	server.access_log_enabled = false;
-	server.application_state = null;
+	server.configuration = {};
 	server.router = null;
 	server.stop_is_requested.store(false);
 	server.open_request_count.store(0);

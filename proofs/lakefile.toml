@@ -1,0 +1,10 @@
+name = "HttpServerSpec"
+version = "0.1.0"
+defaultTargets = ["HttpServerSpec", "gen_vectors"]
+
+[[lean_lib]]
+name = "HttpServerSpec"
+
+[[lean_exe]]
+name = "gen_vectors"
+root = "GenVectors"

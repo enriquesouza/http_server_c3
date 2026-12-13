@@ -3,14 +3,15 @@ module foundation::http;
 import std::core::mem;
 import std::core::dstring;
 import std::thread;
+import std::time;
 
-const long REQUEST_BODY_DEADLINE_PROBE_MILLISECONDS       = 150;
+const Duration REQUEST_BODY_DEADLINE_PROBE_DURATION       = 150 * time::MS;
 const long REQUEST_BODY_DEADLINE_PROBE_SLICE_MILLISECONDS = 30;
 
 fn String build_the_chunked_probe_request_with_the_trailers(int trailer_line_count, sz trailer_line_byte_count)
 {
 	DString request_text = dstring::temp();
-	request_text.append("POST /br/api/upload HTTP/1.1\r\nhost: probe\r\ntransfer-encoding: chunked\r\n\r\n");
+	request_text.append("POST /v1/uploads HTTP/1.1\r\nhost: probe\r\ntransfer-encoding: chunked\r\n\r\n");
 	request_text.append("5\r\nhello\r\n");
 	request_text.append("0\r\n");
 	for (int trailer_index = 0; trailer_index <= trailer_line_count - 1; trailer_index = trailer_index + 1)
@@ -31,7 +32,7 @@ fn Request* read_the_trailer_probe_request(String request_bytes, RequestRefusalK
 	CannedRequestBytes canned = { .bytes = request_bytes };
 	RequestReader* reader     = create_the_request_reader(&canned, &serve_the_canned_request_bytes, null);
 	defer dispose_the_request_reader(reader);
-	Request* request = read_the_request(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
+	Request* request = read_the_request(reader, 2 * 1024 * 1024) ?? null;
 	*out_refusal_kind = reader.last_refusal_kind;
 	return request;
 }
@@ -78,9 +79,9 @@ fn void theTrailerByteCeilingRefusesTheFlood() @test
 	};
 }
 
-fn sz serve_the_dripping_probe_bytes(void* source_context, char[] destination, long maximum_wait_milliseconds)
+fn sz? serve_the_dripping_probe_bytes(void* source_context, char[] destination, Duration maximum_wait)
 {
-	(void)maximum_wait_milliseconds;
+	(void)maximum_wait;
 	CannedRequestBytes* canned = (CannedRequestBytes*)source_context;
 	thread::sleep_ms(REQUEST_BODY_DEADLINE_PROBE_SLICE_MILLISECONDS);
 	String remaining = canned.bytes[canned.served_byte_count..];
@@ -105,9 +106,9 @@ fn void theBodyPhaseDeadlineIsTotalAcrossTheDrip() @test
 		CannedRequestBytes canned = { .bytes = "0123456789abcdefghijklmnopqrstuvwxyz" };
 		RequestReader* reader     = create_the_request_reader(&canned, &serve_the_dripping_probe_bytes, null);
 		defer dispose_the_request_reader(reader);
-		arm_the_read_phase(reader, REQUEST_BODY_DEADLINE_PROBE_MILLISECONDS);
+		arm_the_read_phase(reader, REQUEST_BODY_DEADLINE_PROBE_DURATION);
 		int successful_receive_count = 0;
-		while (successful_receive_count < 20 && receive_once_into_the_buffer(reader) == 1)
+		while (successful_receive_count < 20 && receive_once_into_the_buffer(reader) == ReceiveOutcome.RECEIVED)
 		{
 			successful_receive_count = successful_receive_count + 1;
 		}
@@ -125,13 +126,13 @@ fn void theBodyPhaseArmsOneDeadlineFromThePhaseStart() @test
 		CannedRequestBytes canned = { .bytes = "" };
 		RequestReader* reader     = create_the_request_reader(&canned, &serve_the_canned_request_bytes, null);
 		defer dispose_the_request_reader(reader);
-		arm_the_body_phase(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
-		long first_remaining_milliseconds = get_the_remaining_phase_milliseconds(reader);
+		arm_the_body_phase(reader, 2 * 1024 * 1024);
+		Duration first_remaining = get_the_remaining_phase_duration(reader);
 		thread::sleep_ms(40);
-		long second_remaining_milliseconds = get_the_remaining_phase_milliseconds(reader);
-		assert(first_remaining_milliseconds <= REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS, "the body ceiling clamps the armed budget");
-		assert(second_remaining_milliseconds < first_remaining_milliseconds, "the single armed deadline ticks down across the reads");
-		assert(second_remaining_milliseconds > REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS
-			- 2000, "the deadline was measured once, not restarted per read");
+		Duration second_remaining = get_the_remaining_phase_duration(reader);
+		assert(first_remaining <= REQUEST_BODY_DEADLINE_CEILING, "the body ceiling clamps the armed budget");
+		assert(second_remaining < first_remaining, "the single armed deadline ticks down across the reads");
+		assert(second_remaining > REQUEST_BODY_DEADLINE_CEILING
+			- 2 * time::SEC, "the deadline was measured once, not restarted per read");
 	};
 }

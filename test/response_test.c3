@@ -14,7 +14,7 @@ fn void buildsAndDisposesOneResponse() @test
 	};
 }
 
-fn void writesTheEnvelopeRefusals() @test
+fn void writesTheNeutralErrorResponses() @test
 {
 	@pool()
 	{
@@ -22,27 +22,32 @@ fn void writesTheEnvelopeRefusals() @test
 
 		write_the_invalid_error_to_the_response(response, "the request is wrong");
 		assert(response.status == 400, "the invalid refusal answers 400");
-		assert(((String)read_the_body_bytes_of_the_response(response)).contains("the request is wrong"), "the message rides the body");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"the request is wrong\"}", "the invalid message rides the neutral json error body");
 
 		response.status = 0;
-		write_the_conflict_error_to_the_response(response, "the pair is already booked");
+		write_the_conflict_error_to_the_response(response, "the item already exists");
 		assert(response.status == 409, "the conflict refusal answers 409");
-		assert(((String)read_the_body_bytes_of_the_response(response)).contains("the pair is already booked"), "the message rides the body");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"the item already exists\"}", "the conflict message rides the neutral json error body");
 
 		response.status = 0;
-		write_the_forbidden_error_to_the_response(response, "Admin access required.");
+		write_the_forbidden_error_to_the_response(response, "Access denied.");
 		assert(response.status == 403, "the forbidden refusal answers 403");
-		assert(((String)read_the_body_bytes_of_the_response(response)).contains("Admin access required."), "the frozen reason rides the body");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"Access denied.\"}", "the forbidden reason rides the neutral json error body");
 
 		response.status = 0;
-		write_the_not_found_error_to_the_response(response, "Listing");
+		write_the_not_found_error_to_the_response(response, "Item");
 		assert(response.status == 404, "the not-found refusal answers 404");
-		assert(((String)read_the_body_bytes_of_the_response(response)).contains("Listing"), "the entity name rides the body");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"Item not found.\"}", "the entity name rides the neutral json error body");
 
 		response.status = 0;
 		write_the_internal_error_to_the_response(response, "the story failed");
 		assert(response.status == 500, "the internal refusal answers 500");
-		assert(((String)read_the_body_bytes_of_the_response(response)).contains("An error occurred."), "the public message only, no detail leak");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"An error occurred.\"}", "the public message only, no detail leak");
+
+		response.status = 0;
+		write_the_service_unavailable_error_to_the_response(response, "Try again shortly.");
+		assert(response.status == 503, "the unavailable refusal answers 503");
+		assert(((String)read_the_body_bytes_of_the_response(response)) == "{\"error\":\"Try again shortly.\"}", "the unavailable message rides the neutral json error body");
 
 		response.status = 0;
 		write_the_unauthorized_error_to_the_response(response);

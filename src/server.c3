@@ -4,6 +4,7 @@ module foundation::http;
 import std::io;
 import std::atomic::types;
 import std::collections::list;
+import std::collections::maybe;
 import std::core::array;
 import std::core::mem;
 import std::core::string;
@@ -84,19 +85,11 @@ const long SERVER_DRAIN_LIMIT_MILLISECONDS = 20 * 1000;
 const long SERVER_DRAIN_POLL_MILLISECONDS = 250;
 const int SERVER_ACCEPT_POLL_MILLISECONDS = 200;
 
-const sz SERVER_MAXIMUM_BODY_BYTE_COUNT = 2 * 1024 * 1024;
-
 const sz SERVER_REQUEST_ARENA_BYTE_COUNT = 8 * 1024 * 1024 + 256 * 1024;
 
-const sz SERVER_STANDARD_BODY_BYTE_COUNT = 1024 * 1024;
+const sz SERVER_DEFAULT_BODY_BYTE_LIMIT = 1024 * 1024;
 
-const sz SERVER_UPLOAD_BODY_BYTE_COUNT = 12 * 1024 * 1024;
-
-const String SERVER_SEARCH_HOT_NEARBY_PATH_TEXT = "/api/listings/nearby";
-const String SERVER_SEARCH_HOT_RECOMMENDED_PATH_TEXT = "/api/listings/recommended";
-const String SERVER_SEARCH_HOT_AVAILABILITY_PATH_TEXT = "/availability";
-
-const String SERVER_UPLOAD_BODY_PATH_TEXT = "/api/listings/files";
+const String SERVER_ROUTE_MISS_SUBJECT_TEXT = "route";
 
 excuse
 {
@@ -122,9 +115,21 @@ struct ServerConfiguration
     bool is_development;
     int worker_count;
     bool access_log_enabled;
+    void* handler_context;
+    StaticFiles* static_files;
+    sz default_body_byte_limit;
+    sz maximum_body_byte_limit;
+    BodyLimitFn body_limit_fn;
+    CorsPolicy cors;
 }
 
-const String WORKER_COUNT_ENVIRONMENT_NAME = "ALUGUE_WORKERS";
+struct BodyByteLimits
+{
+    sz default_byte_count;
+    sz maximum_byte_count;
+}
+
+const String WORKER_COUNT_ENVIRONMENT_NAME = "HTTP_SERVER_WORKERS";
 const int WORKER_COUNT_MINIMUM = 1;
 const int WORKER_COUNT_CEILING = 4096;
 
@@ -141,7 +146,7 @@ struct Server
     TcpServerSocket listen_socket;
     bool is_development;
     bool access_log_enabled;
-    ApplicationState* application_state;
+    ServerConfiguration configuration;
     Router* router;
 
     ThreadPool worker_pool;
@@ -156,7 +161,7 @@ struct Server
 Atomic{bool} the_termination_signal_arrived;
 
 
-fn sz read_the_socket_bytes(void* source_context, char[] destination, long maximum_wait_milliseconds)
+fn sz? read_the_socket_bytes(void* source_context, char[] destination, Duration maximum_wait)
 {
     TcpSocket* socket = (TcpSocket*)source_context;
     while (true)
@@ -164,12 +169,12 @@ fn sz read_the_socket_bytes(void* source_context, char[] destination, long maxim
         Poll[1] read_polls;
         read_polls[0].socket = socket.sock;
         read_polls[0].events = PollSubscribe.ANY_READ;
-        ulong? ready_count = net::poll(read_polls[..], (Duration)maximum_wait_milliseconds * time::MS);
+        ulong? ready_count = net::poll(read_polls[..], maximum_wait);
         if (try ready = ready_count)
         {
             if (ready == 0)
             {
-                return (sz)-2;
+                return REQUEST_SOURCE_TIMED_OUT~;
             }
         }
         else
@@ -178,7 +183,7 @@ fn sz read_the_socket_bytes(void* source_context, char[] destination, long maxim
             {
                 continue;
             }
-            return (sz)-1;
+            return REQUEST_SOURCE_FAILED~;
         }
         sz? received_byte_count = socket.read(destination);
         if (try received = received_byte_count)
@@ -189,32 +194,63 @@ fn sz read_the_socket_bytes(void* source_context, char[] destination, long maxim
         {
             continue;
         }
-        return (sz)-1;
+        return REQUEST_SOURCE_FAILED~;
     }
 }
 
-fn sz write_the_socket_bytes(void* sink_context, String bytes)
+fn sz? write_the_socket_bytes(void* sink_context, String bytes)
 {
     TcpSocket* socket = (TcpSocket*)sink_context;
     if (catch socket.write(bytes))
     {
-        return (sz)-1;
+        return REQUEST_SINK_FAILED~;
     }
     return bytes.len;
 }
 
 
-fn sz get_the_body_byte_count_cap_for_the_request(Request* request) @private
+fn BodyByteLimits resolve_the_body_byte_limits(ServerConfiguration* configuration)
 {
-    if (request.target_path.ends_with(SERVER_UPLOAD_BODY_PATH_TEXT))
+    sz configured_default = SERVER_DEFAULT_BODY_BYTE_LIMIT;
+    if (configuration != null && configuration.default_body_byte_limit > 0)
     {
-        return SERVER_UPLOAD_BODY_BYTE_COUNT;
+        configured_default = configuration.default_body_byte_limit;
     }
-    if (request.target_path.ends_with(SERVER_SEARCH_HOT_NEARBY_PATH_TEXT) || request.target_path.ends_with(SERVER_SEARCH_HOT_RECOMMENDED_PATH_TEXT) || request.target_path.ends_with(SERVER_SEARCH_HOT_AVAILABILITY_PATH_TEXT))
+    sz maximum = configured_default;
+    if (configuration != null && configuration.maximum_body_byte_limit > 0)
     {
-        return SERVER_MAXIMUM_BODY_BYTE_COUNT;
+        maximum = configuration.maximum_body_byte_limit;
     }
-    return SERVER_STANDARD_BODY_BYTE_COUNT;
+    return { .default_byte_count = math::min(configured_default, maximum), .maximum_byte_count = maximum };
+}
+
+fn sz get_the_reader_body_byte_limit(ServerConfiguration* configuration)
+{
+    BodyByteLimits limits = resolve_the_body_byte_limits(configuration);
+    if (configuration != null && configuration.body_limit_fn != null)
+    {
+        return limits.maximum_byte_count;
+    }
+    return limits.default_byte_count;
+}
+
+fn void configure_the_request_reader(RequestReader* reader, ServerConfiguration* configuration)
+{
+    if (reader == null)
+    {
+        return;
+    }
+    reader.body_limit_fn = null;
+    if (configuration != null)
+    {
+        reader.body_limit_fn = configuration.body_limit_fn;
+    }
+}
+
+fn Request*? read_the_configured_request(RequestReader* reader, ServerConfiguration* configuration)
+{
+    configure_the_request_reader(reader, configuration);
+    return read_the_request(reader, get_the_reader_body_byte_limit(configuration));
 }
 
 fn void write_the_read_refusal_response(HttpResponse* response, RequestReader* reader) @private
@@ -244,43 +280,37 @@ fn void write_the_read_refusal_response(HttpResponse* response, RequestReader* r
 
 fn void write_the_path_number_parse_failure_response(HttpResponse* response, RouteMatch* route_match) @private
 {
-    write_text_to_the_response(response, 400, string::tformat("Invalid URL: Cannot parse value at index %d with value `%s` to a `i64`", *route_match.path_number_parse_failure_parameter_index, *route_match.path_number_parse_failure_segment));
+    write_text_to_the_response(
+        response,
+        400,
+        string::tformat(
+            "Invalid URL: cannot parse value at index %d (`%s`) as `long`",
+            *route_match.path_number_parse_failure_parameter_index,
+            *route_match.path_number_parse_failure_segment
+        )
+    );
 }
 
 fn void write_the_method_not_allowed_response(HttpResponse* response, RouteMatch* route_match) @private
 {
     write_the_status_line_to_the_response(response, 405);
     String[] allowed_methods = route_match.allowed_methods[:route_match.allowed_method_count];
-    if (array::contains(allowed_methods, "QUERY"))
-    {
-        write_the_header_to_the_response(response, "allow", "GET, QUERY, OPTIONS");
-        return;
-    }
     List{String} allow_tokens;
     allow_tokens.tinit();
-    String[2] precedences = { "PUT", "DELETE" };
-    foreach (String precedence : precedences)
-    {
-        if (array::contains(allowed_methods, precedence))
-        {
-            allow_tokens.push(precedence);
-        }
-    }
     foreach (String method : allowed_methods)
     {
-        if (array::contains(precedences, method))
+        if (!array::contains(allow_tokens.array_view(), method))
         {
-            continue;
+            allow_tokens.push(method);
         }
-        allow_tokens.push(method);
-        if (method == "GET")
+        if (method == "GET" && !array::contains(allowed_methods, "HEAD") && !array::contains(allow_tokens.array_view(), "HEAD"))
         {
             allow_tokens.push("HEAD");
         }
     }
     if (!allow_tokens.is_empty())
     {
-        write_the_header_to_the_response(response, "allow", string::tjoin(allow_tokens.array_view(), ","));
+        write_the_header_to_the_response(response, "allow", string::tjoin(allow_tokens.array_view(), ", "));
     }
 }
 
@@ -312,19 +342,14 @@ CorsResponseSeam the_server_cors_seam = {
 
 fn void route_the_request(Server* server, Request* request, HttpResponse* response, String peer_address) @private
 {
-    String[1] no_origins = { "" };
-    if (request.target_path.starts_with(HTTP_PHOTOS_PATH_PREFIX_TEXT))
+    StaticFiles* static_files = server.configuration.static_files;
+    if (check_if_the_static_files_serve_the_path(static_files, request.target_path))
     {
         if (request.method != "GET" && request.method != "HEAD")
         {
             write_the_status_line_to_the_response(response, 405);
             write_the_header_to_the_response(response, "allow", "GET,HEAD");
             return;
-        }
-        StaticFiles* static_files = null;
-        if (server.application_state != null)
-        {
-            static_files = server.application_state.static_files;
         }
         serve_the_static_file(static_files, request, response);
         return;
@@ -337,7 +362,7 @@ fn void route_the_request(Server* server, Request* request, HttpResponse* respon
     {
         if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
         {
-            write_the_cors_headers_to_the_response(request, response, no_origins[:0], the_server_cors_seam);
+            write_the_cors_headers_to_the_response(request, response, &server.configuration.cors, the_server_cors_seam);
         }
         return;
     }
@@ -347,7 +372,7 @@ fn void route_the_request(Server* server, Request* request, HttpResponse* respon
     }
     else if (handler_function == null)
     {
-        write_the_status_line_to_the_response(response, 404);
+        write_the_not_found_error_to_the_response(response, SERVER_ROUTE_MISS_SUBJECT_TEXT);
     }
     else if (check_if_the_client_is_allowed_by_the_rate_limit(route_match.rate_limiter, request, peer_address, response, &write_the_too_many_requests_refusal_to_the_response))
     {
@@ -357,18 +382,18 @@ fn void route_the_request(Server* server, Request* request, HttpResponse* respon
         }
         else
         {
-            handler_function(request, response, server.application_state);
+            handler_function(request, response, server.configuration.handler_context);
             write_the_negotiated_body_to_the_response(request, response);
         }
     }
-    write_the_cors_headers_to_the_response(request, response, no_origins[:0], the_server_cors_seam);
+    write_the_cors_headers_to_the_response(request, response, &server.configuration.cors, the_server_cors_seam);
 }
 
 fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, String peer_address, DString* head_buffer) @private
 {
     Clock started_at = clock::now();
     HttpResponse* response = create_the_response();
-    String request_identity = create_the_request_id();
+    String request_identity = create_the_request_id(tmem);
     write_the_header_to_the_response(response, HTTP_REQUEST_NUMBER_HEADER, request_identity);
     route_the_request(server, request, response, peer_address);
     if (request.method == "HEAD")
@@ -376,14 +401,14 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
         clear_the_body_of_the_response(response);
     }
     bool will_close = !request.keep_alive || server.stop_is_requested.load();
-    if (will_close && request.http_version == "HTTP/1.1")
+    if (will_close && request.http_version == HttpVersion.HTTP_1_1)
     {
         write_the_header_to_the_response(response, "connection", "close");
     }
     bool was_sent = send_the_response_to_the_client_with_head_buffer(response, socket, server.is_development, head_buffer);
     if (server.access_log_enabled)
     {
-        write_the_access_log_line(request_identity, request, response.status, started_at.to_now().to_ms(), &write_the_information_line_to_the_log);
+        write_the_access_log_line(tmem, request_identity, request, response.status, started_at.to_now(), &write_the_information_line_to_the_log);
     }
     dispose_the_response(response);
     return was_sent && request.keep_alive && !server.stop_is_requested.load();
@@ -424,7 +449,6 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
             (void)socket.close();
             return;
         }
-        reader.body_limit_fn = &get_the_body_byte_count_cap_for_the_request;
         DString head_buffer;
         head_buffer.init(mem);
         defer head_buffer.free();
@@ -433,8 +457,13 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
         {
             @pool()
             {
-                Request* request = read_the_request(reader, SERVER_UPLOAD_BODY_BYTE_COUNT);
-                if (request == null)
+                if (try request = read_the_configured_request(reader, &server.configuration))
+                {
+                    server.open_request_count.add(1);
+                    keep_serving = serve_one_request(server, socket, request, peer_address, &head_buffer);
+                    server.open_request_count.sub(1);
+                }
+                else
                 {
                     if (reader.last_refusal_kind != RequestRefusalKind.NONE)
                     {
@@ -444,12 +473,6 @@ fn void serve_the_connection(Server* server, TcpSocket* socket) @private
                         dispose_the_response(error_response);
                     }
                     keep_serving = false;
-                }
-                else
-                {
-                    server.open_request_count.add(1);
-                    keep_serving = serve_one_request(server, socket, request, peer_address, &head_buffer);
-                    server.open_request_count.sub(1);
                 }
             };
         }
@@ -479,9 +502,9 @@ fn void forget_the_active_socket(Server* server, NativeSocket socket_descriptor)
 extern fn void* malloc_zone_pressure_relief(void* zone, usz goal) @cname("malloc_zone_pressure_relief");
 extern fn int malloc_trim(usz pad) @cname("malloc_trim");
 
-const long SERVER_MEMORY_SWEEP_INTERVAL_MILLISECONDS = 5000;
+const Duration SERVER_MEMORY_SWEEP_INTERVAL = 5 * time::SEC;
 
-long the_last_memory_sweep_milliseconds = 0;
+Maybe{Clock} the_last_memory_sweep_at = {};
 
 fn void sweep_the_released_pages_when_idle(Server* server) @private
 {
@@ -489,12 +512,15 @@ fn void sweep_the_released_pages_when_idle(Server* server) @private
     {
         return;
     }
-    long now_milliseconds = get_the_monotonic_milliseconds();
-    if (now_milliseconds - the_last_memory_sweep_milliseconds < SERVER_MEMORY_SWEEP_INTERVAL_MILLISECONDS)
+    Clock now = clock::now();
+    if (try last_sweep = the_last_memory_sweep_at.get())
     {
-        return;
+        if (now - last_sweep < SERVER_MEMORY_SWEEP_INTERVAL.to_nano())
+        {
+            return;
+        }
     }
-    the_last_memory_sweep_milliseconds = now_milliseconds;
+    the_last_memory_sweep_at.set(now);
     $if env::DARWIN:
         (void)malloc_zone_pressure_relief(null, 0);
     $endif
@@ -648,7 +674,7 @@ fn int read_the_server_worker_count(ServerConfiguration* configuration) @private
     return configured_worker_count;
 }
 
-fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState* application_state, Router* router)
+fn Server* start_the_server(ServerConfiguration* configuration, Router* router)
 {
     if (configuration == null || configuration.bind.len == 0)
     {
@@ -679,7 +705,7 @@ fn Server* start_the_server(ServerConfiguration* configuration, ApplicationState
     server.listen_socket = listen_socket;
     server.is_development = configuration.is_development;
     server.access_log_enabled = configuration.access_log_enabled;
-    server.application_state = application_state;
+    server.configuration = *configuration;
     server.router = router;
     server.stop_is_requested.store(false);
     server.open_request_count.store(0);

@@ -4,6 +4,7 @@ import moka;
 import std::net;
 import std::net::tcp;
 import std::time;
+import std::time::clock;
 
 CachedBody* the_released_cached_body_for_the_test = null;
 int the_release_call_count_for_the_test           = 0;
@@ -99,12 +100,12 @@ fn void theExpiredSendWindowRefusesToSendEvenOnAHealthySocket() @test
 		defer (void)client_side.close();
 		String head_text                   = "HTTP/1.1 200 OK\r\n";
 		String body_text                   = "{\"ok\":1}";
-		long expired_deadline_milliseconds = get_the_monotonic_milliseconds() - 1;
+		Clock expired_deadline = clock::now() - time::MS;
 		assert(!send_the_head_and_body_to_the_socket_before(
 			&server_side,
 			head_text,
 			body_text,
-			expired_deadline_milliseconds
+			expired_deadline
 		), "the expired window refuses to send");
 		assert(!did_the_probe_peer_receive_bytes(&client_side), "no byte reached the peer behind the expired window");
 	};
@@ -121,12 +122,12 @@ fn void theOpenSendWindowDeliversTheWholeAnswer() @test
 		defer (void)client_side.close();
 		String head_text                = "HTTP/1.1 200 OK\r\n";
 		String body_text                = "{\"ok\":1}";
-		long open_deadline_milliseconds = get_the_monotonic_milliseconds() + RESPONSE_SEND_TOTAL_DEADLINE_MILLISECONDS;
+		Clock open_deadline = clock::now() + RESPONSE_SEND_TOTAL_DEADLINE;
 		assert(send_the_head_and_body_to_the_socket_before(
 			&server_side,
 			head_text,
 			body_text,
-			open_deadline_milliseconds
+			open_deadline
 		), "the open window sends");
 		char[64] echo_bytes;
 		sz received_byte_count = 0;
@@ -186,8 +187,8 @@ fn void theNegotiationKeepsTheBodyForTheSendEndRelease() @test
 		reset_the_probe_release_recording();
 		Request request = { };
 		request.method = "GET";
-		request.target_path = "/br/api/home-boot";
-		request.http_version = "HTTP/1.1";
+		request.target_path = "/v1/items";
+		request.http_version = HttpVersion.HTTP_1_1;
 		HttpResponse* response       = create_the_response();
 		CachedBody probe_cached_body = { .raw = "{\"cached\":1}", .brotli = "" };
 		respond_with_the_rendered_body(response, "{\"rendered\":1}", &probe_cached_body);

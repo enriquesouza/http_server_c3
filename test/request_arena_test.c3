@@ -4,6 +4,7 @@ import std::collections::list;
 import std::core::mem;
 import std::core::string;
 import std::thread;
+import std::time;
 
 struct CannedRequestBytes
 {
@@ -18,9 +19,9 @@ struct RequestArenaProbe
 	sz served_body_byte_count;
 }
 
-fn sz serve_the_canned_request_bytes(void* source_context, char[] destination, long maximum_wait_milliseconds)
+fn sz? serve_the_canned_request_bytes(void* source_context, char[] destination, Duration maximum_wait)
 {
-	(void)maximum_wait_milliseconds;
+	(void)maximum_wait;
 	CannedRequestBytes* canned = (CannedRequestBytes*)source_context;
 	String remaining = canned.bytes[canned.served_byte_count..];
 	if (remaining.len == 0)
@@ -37,14 +38,14 @@ fn Request* read_the_canned_request(CannedRequestBytes* canned)
 {
 	RequestReader* reader = create_the_request_reader(canned, &serve_the_canned_request_bytes, null);
 	defer dispose_the_request_reader(reader);
-	return read_the_request(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
+	return read_the_request(reader, 2 * 1024 * 1024) ?? null;
 }
 
 fn void probe_the_request_hands_out_the_arena_of_its_scope() @test
 {
 	@pool()
 	{
-		CannedRequestBytes canned = { .bytes = "GET /br/api/health HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+		CannedRequestBytes canned = { .bytes = "GET /v1/health HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 		Request* request = read_the_canned_request(&canned);
 		assert(request != null, "the canned request is read");
 		assert(request.arena.ptr == tmem.ptr, "the request hands out the arena it was read in");
@@ -61,14 +62,14 @@ fn int serve_the_probe_connection(void* raw_probe)
 	{
 		@pool()
 		{
-			CannedRequestBytes canned = { .bytes = "GET /br/api/home-boot HTTP/1.1\r\nHost: localhost\r\n\r\n" };
+			CannedRequestBytes canned = { .bytes = "GET /v1/items HTTP/1.1\r\nHost: localhost\r\n\r\n" };
 			Request* request = read_the_canned_request(&canned);
 			probe.request_was_read = request != null;
 			sz body_byte_count = 5 * 1024 * 1024;
 			DString body = dstring::new_with_capacity(request.arena, body_byte_count + REQUEST_READ_SCRATCH_BYTE_COUNT);
 			while (body.len() < body_byte_count)
 			{
-				body.append("{\"filters_flat\":[],\"nearby_grid\":{},\"recommended_sections\":{}}");
+				body.append("{\"id\":1,\"name\":\"item\",\"tags\":[\"a\",\"b\"]}");
 			}
 			probe.served_body_byte_count = body.len();
 		};
@@ -90,7 +91,7 @@ fn void probe_a_body_sized_request_never_opens_a_block_beyond_the_arena() @test
 	}
 	(void)probe_thread.join();
 	assert(probe.request_was_read, "the canned request is read on a fresh worker thread");
-	assert(probe.served_body_byte_count >= 5 * 1024 * 1024, "a body several times the home boot size fits in the request arena");
+	assert(probe.served_body_byte_count >= 5 * 1024 * 1024, "a multi-megabyte body fits in the request arena");
 	assert(backing.total_allocation_count() == 1, "only the arena block itself ever reaches the backing allocator");
 	assert(backing.allocation_count() == 0, "the arena block returns to the backing allocator when the thread ends");
 }

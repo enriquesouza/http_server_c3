@@ -23,7 +23,7 @@ fn void answersTheMissingFieldRejection() @test
 	{
 		reset_the_extractor_recording();
 		HttpResponse scratch_response = {};
-		String body_text = "{\"title\":\"sala\"}";
+		String body_text = "{\"title\":\"item\"}";
 		write_the_json_body_missing_field_rejection(&scratch_response, "price", body_text, &record_the_rejection_text);
 		assert(the_recorded_rejection_status_for_the_test == 400, "the missing field answers 400");
 		assert(the_recorded_rejection_text_for_the_test == "Json deserialize error: missing field `price` at line 1 column 16", "the field is named and the position is pinned");
@@ -50,17 +50,17 @@ fn void namesTheFirstMissingFieldInOrder() @test
 	{
 		reset_the_extractor_recording();
 		HttpResponse scratch_response = {};
-		String[3] required_field_texts = { "check_in_date", "listing_id", "client_id" };
+		String[3] required_field_texts = { "code", "item_id", "owner_id" };
 
 		assert(check_and_write_the_first_missing_body_field_rejection("{\"a\":1}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
-		assert(the_recorded_rejection_text_for_the_test == "Json deserialize error: missing field `check_in_date` at line 1 column 7", "the first missing field in order, at the end of the body");
+		assert(the_recorded_rejection_text_for_the_test == "Json deserialize error: missing field `code` at line 1 column 7", "the first missing field in order, at the end of the body");
 
 		reset_the_extractor_recording();
-		assert(check_and_write_the_first_missing_body_field_rejection("{\"check_in_date\":null}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
-		assert(the_recorded_rejection_text_for_the_test.contains("missing field `listing_id`"), "null steps to the next absent");
+		assert(check_and_write_the_first_missing_body_field_rejection("{\"code\":null}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "the rejection writes");
+		assert(the_recorded_rejection_text_for_the_test.contains("missing field `item_id`"), "null steps to the next absent");
 
 		reset_the_extractor_recording();
-		assert(!check_and_write_the_first_missing_body_field_rejection("{\"check_in_date\":1,\"listing_id\":2,\"client_id\":3}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
+		assert(!check_and_write_the_first_missing_body_field_rejection("{\"code\":1,\"item_id\":2,\"owner_id\":3}", required_field_texts[..], &scratch_response, &record_the_rejection_text), "nothing writes");
 		assert(the_recorded_rejection_status_for_the_test == 0, "no status rode the passing walk");
 	};
 }
@@ -75,32 +75,32 @@ fn void answersTheQueryIntegerRejection() @test
 		String[5] refused_core_texts = { "cannot parse integer from empty string", "invalid digit found in string", "invalid digit found in string", "invalid digit found in string", "invalid digit found in string" };
 		foreach (query_index, refused_query_text : refused_query_texts)
 		{
-			Request request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = refused_query_text, .http_version = "HTTP/1.1" };
+			Request request = { .method = "GET", .target_path = "/v1/items", .query_string = refused_query_text, .http_version = HttpVersion.HTTP_1_1 };
 			long number_value = 0;
 			assert(check_and_write_the_query_integer_parse_rejection(&request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the rejection writes");
 			assert(the_recorded_rejection_status_for_the_test == 400, "the refusal answers 400");
 			assert(the_recorded_rejection_text_for_the_test.contains(refused_core_texts[query_index]), "the core ParseIntError text");
-			assert(the_recorded_rejection_text_for_the_test.starts_with("Query deserialize error: "), "the ntex Query head, no field named");
+			assert(the_recorded_rejection_text_for_the_test.starts_with("Query deserialize error: "), "the query deserialize prefix, no field named");
 			reset_the_extractor_recording();
 		}
 
-		Request overflow_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "limit=99999999999999999999", .http_version = "HTTP/1.1" };
+		Request overflow_request = { .method = "GET", .target_path = "/v1/items", .query_string = "limit=99999999999999999999", .http_version = HttpVersion.HTTP_1_1 };
 		long number_value = 0;
 		assert(check_and_write_the_query_integer_parse_rejection(&overflow_request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the overflow rejection writes");
 		assert(the_recorded_rejection_text_for_the_test.contains("number too large"), "the too-large arm");
 
 		reset_the_extractor_recording();
-		Request underflow_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "limit=-99999999999999999999", .http_version = "HTTP/1.1" };
+		Request underflow_request = { .method = "GET", .target_path = "/v1/items", .query_string = "limit=-99999999999999999999", .http_version = HttpVersion.HTTP_1_1 };
 		assert(check_and_write_the_query_integer_parse_rejection(&underflow_request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the underflow rejection writes");
 		assert(the_recorded_rejection_text_for_the_test.contains("number too small"), "the too-small arm");
 
 		reset_the_extractor_recording();
-		Request lone_sign_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "limit=+", .http_version = "HTTP/1.1" };
+		Request lone_sign_request = { .method = "GET", .target_path = "/v1/items", .query_string = "limit=+", .http_version = HttpVersion.HTTP_1_1 };
 		assert(check_and_write_the_query_integer_parse_rejection(&lone_sign_request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the lone sign refuses");
 		assert(the_recorded_rejection_text_for_the_test.contains("invalid digit found in string"), "the lone sign is a digit failure");
 
 		reset_the_extractor_recording();
-		Request out_of_window_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "limit=500", .http_version = "HTTP/1.1" };
+		Request out_of_window_request = { .method = "GET", .target_path = "/v1/items", .query_string = "limit=500", .http_version = HttpVersion.HTTP_1_1 };
 		assert(check_and_write_the_query_integer_parse_rejection(&out_of_window_request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the out-of-window value refuses");
 		assert(the_recorded_rejection_text_for_the_test.contains("number too large"), "500 is digit-legal but past the caller's window");
 	};
@@ -113,18 +113,18 @@ fn void letsInWindowIntegersThrough() @test
 		reset_the_extractor_recording();
 		HttpResponse scratch_response = {};
 
-		Request request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "limit=200", .http_version = "HTTP/1.1" };
+		Request request = { .method = "GET", .target_path = "/v1/items", .query_string = "limit=200", .http_version = HttpVersion.HTTP_1_1 };
 		long number_value = 0;
 		assert(!check_and_write_the_query_integer_parse_rejection(&request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "nothing writes");
 		assert(number_value == 200, "the number lands");
 		assert(the_recorded_rejection_status_for_the_test == 0, "no status rode the passing value");
 
-		Request negative_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "page=-3", .http_version = "HTTP/1.1" };
+		Request negative_request = { .method = "GET", .target_path = "/v1/items", .query_string = "page=-3", .http_version = HttpVersion.HTTP_1_1 };
 		long negative_value = 0;
 		assert(!check_and_write_the_query_integer_parse_rejection(&negative_request, "page", -5, 5, &negative_value, &scratch_response, &record_the_rejection_text), "the negative in-window value passes");
 		assert(negative_value == -3, "the negative number lands");
 
-		Request minimum_request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "page=-9223372036854775808", .http_version = "HTTP/1.1" };
+		Request minimum_request = { .method = "GET", .target_path = "/v1/items", .query_string = "page=-9223372036854775808", .http_version = HttpVersion.HTTP_1_1 };
 		long minimum_value = 0;
 		assert(!check_and_write_the_query_integer_parse_rejection(&minimum_request, "page", long::min, 5, &minimum_value, &scratch_response, &record_the_rejection_text), "the INT64_MIN magnitude parses");
 		assert(minimum_value == long::min, "the one magnitude without a positive twin lands whole");
@@ -137,7 +137,7 @@ fn void theAbsentParameterLeavesTheDefault() @test
 	{
 		reset_the_extractor_recording();
 		HttpResponse scratch_response = {};
-		Request request = { .method = "GET", .target_path = "/br/api/admin/listings", .query_string = "sort=quality", .http_version = "HTTP/1.1" };
+		Request request = { .method = "GET", .target_path = "/v1/items", .query_string = "sort=quality", .http_version = HttpVersion.HTTP_1_1 };
 		long number_value = 77;
 		assert(!check_and_write_the_query_integer_parse_rejection(&request, "limit", 1, 200, &number_value, &scratch_response, &record_the_rejection_text), "the absent parameter passes");
 		assert(number_value == 77, "the caller's default stands");

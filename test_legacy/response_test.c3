@@ -1,19 +1,12 @@
 module http_server;
 
-// response_test.c3 — the regression suite of foundation::http's response
-// half. Port of api_c/tests/test_http_response.c (the munit harness traded
-// for the C3 @test runners; all four cases kept).
+// response_test.c3 — the regression suite for response building and header validation.
 //
-// Rust ground truth: the ntex HttpResponse builders (HttpResponse::BadRequest
-// .body(text) et al.) — status + content type + body bytes in one call, the
-// sticky-refusal law mirroring the 2026-09-22 transport audit A4 (a header
-// carrying CR/LF/NUL can never reach the response).
+// Status + content type + body bytes in one call, with sticky-refusal
+// guarding against CR/LF/NUL injection on headers.
 //
-// The C twin drove a fixture arena per case; the C3 request pool is ambient,
-// so each case opens one @pool() — every text and byte slice of the response
-// dies with it. test_headers.c is NOT here: the request/router lane claimed
-// it (the wire-guard cases sit gated in request_router_test.c3 and unblock
-// with this file's doors).
+// Each case opens an ambient @pool() so response buffers and header copies
+// are released when the test scope exits.
 
 fn void buildsAndDisposesOneResponse() @test
 {
@@ -31,45 +24,42 @@ fn void buildsAndDisposesOneResponse() @test
     };
 }
 
-fn void writesTheEnvelopeRefusals() @test
+fn void writesTheNeutralErrorResponses() @test
 {
     @pool()
     {
         HttpResponse* response = createTheResponse();
 
-        // Each envelope refusal answers its status with the message inside the
-        // invalid-shaped Json body.
+        // Each error response answers its status with the neutral JSON body
+        // {"error":"<message>"}.
         writeTheInvalidErrorToTheResponse(response, "the request is wrong");
         assert(response.statusNumber == 400, "the invalid refusal answers 400");
-        assert(((String)readTheBodyBytesOfTheResponse(response)).contains("the request is wrong"), "the message rides the body");
+        assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"error\":\"the request is wrong\"}", "the message rides the body");
 
         response.statusNumber = 0;
-        writeTheConflictErrorToTheResponse(response, "the pair is already booked");
+        writeTheConflictErrorToTheResponse(response, "the item already exists");
         assert(response.statusNumber == 409, "the conflict refusal answers 409");
-        assert(((String)readTheBodyBytesOfTheResponse(response)).contains("the pair is already booked"), "the message rides the body");
+        assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"error\":\"the item already exists\"}", "the message rides the body");
 
         response.statusNumber = 0;
-        writeTheForbiddenErrorToTheResponse(response, "Admin access required.");
+        writeTheForbiddenErrorToTheResponse(response, "Access denied.");
         assert(response.statusNumber == 403, "the forbidden refusal answers 403");
-        assert(((String)readTheBodyBytesOfTheResponse(response)).contains("Admin access required."), "the frozen reason rides the body");
+        assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"error\":\"Access denied.\"}", "the reason rides the body");
 
         response.statusNumber = 0;
-        writeTheNotFoundErrorToTheResponse(response, "Listing");
+        writeTheNotFoundErrorToTheResponse(response, "Item");
         assert(response.statusNumber == 404, "the not-found refusal answers 404");
-        assert(((String)readTheBodyBytesOfTheResponse(response)).contains("Listing"), "the entity name rides the body");
+        assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"error\":\"Item not found.\"}", "the entity name rides the body");
 
         response.statusNumber = 0;
         writeTheInternalErrorToTheResponse(response, "the story failed");
         assert(response.statusNumber == 500, "the internal refusal answers 500");
-        // The reason rides the LOG (the writeTheInternalErrorToTheResponse body
-        // logs it), never the response — the body carries the frozen Rust public
-        // message INTERNAL_PUBLIC_MESSAGE ("An error occurred.", crates/domain
-        // error.rs) so the detail never leaks.
-        assert(((String)readTheBodyBytesOfTheResponse(response)).contains("An error occurred."), "the public message only, no detail leak");
+        // The reason rides the LOG (writeTheInternalErrorToTheResponse logs
+        // it), never the response — the body carries the public message
+        // "An error occurred." so internal detail never leaks.
+        assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"error\":\"An error occurred.\"}", "the public message only, no detail leak");
 
-        // The unauthorized refusal is the BODYLESS 401 (nothing is copied —
-        // the Rust writeErrorToTheResponse's empty-message arm; the status
-        // alone carries it).
+        // The unauthorized refusal is the BODYLESS 401.
         response.statusNumber = 0;
         writeTheUnauthorizedErrorToTheResponse(response);
         assert(response.statusNumber == 401, "the unauthorized refusal answers 401");
@@ -92,8 +82,7 @@ fn void writesPlainAndRawJsonBodies() @test
         writeThePlainJsonToTheResponse(response, 201, "{\"id\":7}");
         assert(response.statusNumber == 201, "the status rides");
         assert(((String)readTheBodyBytesOfTheResponse(response)) == "{\"id\":7}", "the body lands byte for byte");
-        // the Rust Json extractor's answer shape: the content type is exactly
-        // "application/json" — no charset suffix, no vary header
+        // Plain JSON uses "application/json" with no charset suffix and no Vary header.
         assert(response.headerPairs.array_view()[0].headerValueText == "application/json", "the plain-json content type carries no charset");
         assert(response.headerPairs.len() == 1, "no vary header rides the plain-json write");
 

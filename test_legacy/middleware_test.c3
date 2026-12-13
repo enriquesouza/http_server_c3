@@ -1,25 +1,13 @@
 module http_server;
 
 // middleware_test.c3 — the request identity, the access log, and the CORS
-// layer suite. Ported from api_c/tests/test_headers.c (180 lines): the
-// middleware/CORS slice of that suite lands here, driving the middleware
-// doors through the RESPONSE SEAM (see middleware.c3) with a recording fake —
-// no response.c3 door is touched. The response-guard cases of test_headers.c
-// (the writeTheHeaderToTheResponse wire guard and the serialized head) stay
-// parked in request_router_test.c3's comment block: they exercise the
-// response wave's doors, not this file's, and the wave that owns them
-// uncomments them there.
+// layer suite. Drives the middleware doors through the response seam with a
+// recording fake.
 //
-// What this suite pins that the C twin's suite covered by proxy: the exact
-// CORS stamp names and values the server writes (the allow-methods list with
-// the literal QUERY method, the allow-headers list with the session token,
-// the expose list with retry-after and x-request-id — the byte contracts the
-// fourth header case listed among the "clean values"), the preflight
-// statuses, and the access log line's shape with its redaction.
-//
-// The identity cases are new pins for a reshaped door: the C twin filled a
-// caller buffer; the C3 door answers one fresh temp-pool String, so the
-// 32-lowercase-hex shape and the fresh-per-call property carry the contract.
+// Pins the exact CORS stamp names and values the server writes (the
+// allow-methods list with QUERY, the default allow-headers and expose-headers
+// lists from CorsPolicy, the preflight statuses, and the access log line's
+// shape with its redaction).
 
 import std::core::string;
 
@@ -89,7 +77,7 @@ fn void resetTheMiddlewareRecording()
 fn void fillTheMiddlewareRequest(Request* request, HeaderPair[] headerPairBlock, String methodText, String originText, bool carriesThePreflightHeader)
 {
     request.methodText = methodText;
-    request.targetPath = "/br/api/listings";
+    request.targetPath = "/v1/items";
     request.httpVersionText = "HTTP/1.1";
     sz headerCount = 0;
     if (originText.len > 0)
@@ -154,12 +142,12 @@ fn void thePreflightQuestionNeedsOptionsAndTheHeader() @test
     {
         HeaderPair[2] preflightHeaderPairs;
         Request preflightRequest;
-        fillTheMiddlewareRequest(&preflightRequest, preflightHeaderPairs[..], "OPTIONS", "https://alugue.io", true);
+        fillTheMiddlewareRequest(&preflightRequest, preflightHeaderPairs[..], "OPTIONS", "https://example.com", true);
         assert(checkIfTheRequestIsAPreflight(&preflightRequest), "OPTIONS with the request-method header is a preflight");
 
         HeaderPair[1] plainHeaderPairs;
         Request plainRequest;
-        fillTheMiddlewareRequest(&plainRequest, plainHeaderPairs[..], "GET", "https://alugue.io", false);
+        fillTheMiddlewareRequest(&plainRequest, plainHeaderPairs[..], "GET", "https://example.com", false);
         assert(!checkIfTheRequestIsAPreflight(&plainRequest), "GET is never a preflight");
 
         HeaderPair[1] bareHeaderPairs;
@@ -181,16 +169,17 @@ fn void theNormalAnswerStampsCredentialsAndExposeAlways() @test
         HttpResponse scratchResponse = {};
         CorsResponseSeam seam = makeTheRecordingCorsSeam();
 
-        // The allowed origin: credentials, expose, and the origin echo.
         HeaderPair[1] requestHeaderPairs;
         Request request;
-        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "GET", "https://alugue.io", false);
-        String[1] allowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, allowedOriginTexts[..], seam);
-        assert(theRecordedCorsStampCount == 3, "three stamps on the allowed normal answer");
+        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "GET", "https://example.com", false);
+        String[1] allowedOriginTexts = { "https://example.com" };
+        CorsPolicy policy = { .allowed_origins = allowedOriginTexts[..], .allow_credentials = true };
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
+        assert(theRecordedCorsStampCount == 4, "four stamps on the allowed normal answer");
         assert(corsStamp(0) == "access-control-allow-credentials=true", "credentials on, byte for byte");
-        assert(corsStamp(1) == "access-control-expose-headers=retry-after,x-request-id", "the expose list is the frozen pair");
-        assert(corsStamp(2) == "access-control-allow-origin=https://alugue.io", "the allowed origin echoes");
+        assert(corsStamp(1) == "access-control-expose-headers=retry-after,x-request-id", "the expose list is the default pair");
+        assert(corsStamp(2) == "access-control-allow-origin=https://example.com", "the allowed origin echoes");
+        assert(corsStamp(3) == "vary=Origin", "the echoed origin varies the cache");
         assert(theRecordedStatusWriteForTheTest == 0, "a normal answer writes no status");
         assert(theClearBodyCountForTheTest == 0, "a normal answer clears no body");
     };
@@ -204,14 +193,12 @@ fn void theNormalAnswerWithoutAnAllowedOriginStillStampsCredentials() @test
         HttpResponse scratchResponse = {};
         CorsResponseSeam seam = makeTheRecordingCorsSeam();
 
-        // A disallowed origin: credentials and expose ride EVERY response,
-        // the allow-origin stamp does not (the Rust middleware, branch for
-        // branch) — and no Vary is written on a normal answer.
         HeaderPair[1] requestHeaderPairs;
         Request request;
         fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "GET", "https://evil.example", false);
-        String[1] allowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, allowedOriginTexts[..], seam);
+        String[1] allowedOriginTexts = { "https://example.com" };
+        CorsPolicy policy = { .allowed_origins = allowedOriginTexts[..], .allow_credentials = true };
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
         assert(theRecordedCorsStampCount == 2, "two stamps on the disallowed normal answer");
         assert(corsStamp(0) == "access-control-allow-credentials=true", "credentials ride regardless");
         assert(corsStamp(1) == "access-control-expose-headers=retry-after,x-request-id", "the expose list rides regardless");
@@ -220,14 +207,13 @@ fn void theNormalAnswerWithoutAnAllowedOriginStillStampsCredentials() @test
         HeaderPair[1] bareRequestHeaderPairs;
         Request bareRequest;
         fillTheMiddlewareRequest(&bareRequest, bareRequestHeaderPairs[..], "QUERY", "", false);
-        String[1] bareAllowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&bareRequest, &scratchResponse, bareAllowedOriginTexts[..], seam);
+        writeTheCorsHeadersToTheResponse(&bareRequest, &scratchResponse, &policy, seam);
         assert(theRecordedCorsStampCount == 2, "the QUERY answer without an origin stamps the same pair");
         assert(corsStamp(0) == "access-control-allow-credentials=true", "credentials ride the QUERY answer");
     };
 }
 
-fn void theAllowedPreflightAnswersTheEmpty200WithFiveStamps() @test
+fn void theAllowedPreflightAnswersTheEmpty200WithSixStamps() @test
 {
     @pool()
     {
@@ -237,16 +223,17 @@ fn void theAllowedPreflightAnswersTheEmpty200WithFiveStamps() @test
 
         HeaderPair[2] requestHeaderPairs;
         Request request;
-        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "OPTIONS", "https://alugue.io", true);
-        String[1] allowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, allowedOriginTexts[..], seam);
-        // The five CORS stamps, in the Rust middleware's own order.
-        assert(theRecordedCorsStampCount == 5, "the five preflight stamps");
+        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "OPTIONS", "https://example.com", true);
+        String[1] allowedOriginTexts = { "https://example.com" };
+        CorsPolicy policy = { .allowed_origins = allowedOriginTexts[..], .allow_credentials = true };
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
+        assert(theRecordedCorsStampCount == 6, "the six preflight stamps");
         assert(corsStamp(0) == "access-control-allow-credentials=true", "credentials first");
         assert(corsStamp(1) == "access-control-allow-methods=GET,POST,PUT,PATCH,DELETE,OPTIONS,QUERY", "the exact method list, QUERY included, no spaces");
-        assert(corsStamp(2) == "access-control-allow-headers=content-type,authorization,accept,x-session-token", "the exact header list, session token included");
-        assert(corsStamp(3) == "access-control-allow-origin=https://alugue.io", "the origin echo");
+        assert(corsStamp(2) == "access-control-allow-headers=content-type,authorization,accept", "the exact default header list");
+        assert(corsStamp(3) == "access-control-allow-origin=https://example.com", "the origin echo");
         assert(corsStamp(4) == "access-control-max-age=86400", "the day of seconds");
+        assert(corsStamp(5) == "vary=Origin", "the echoed origin varies the cache");
         assert(theRecordedStatusWriteForTheTest == 200, "the empty 200 preflight answer");
         assert(theClearBodyCountForTheTest == 0, "the allowed preflight clears nothing");
     };
@@ -265,11 +252,12 @@ fn void theAllowedPreflightKeepsAnAlreadyWrittenStatus() @test
         theCarriesAStatusAnswerForTheTest = 1;
         HeaderPair[2] requestHeaderPairs;
         Request request;
-        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "OPTIONS", "https://alugue.io", true);
-        String[1] allowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, allowedOriginTexts[..], seam);
+        fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "OPTIONS", "https://example.com", true);
+        String[1] allowedOriginTexts = { "https://example.com" };
+        CorsPolicy policy = { .allowed_origins = allowedOriginTexts[..], .allow_credentials = true };
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
         assert(theRecordedStatusWriteForTheTest == 0, "the metered preflight keeps its status");
-        assert(theRecordedCorsStampCount == 5, "the five stamps still ride");
+        assert(theRecordedCorsStampCount == 6, "the six stamps still ride");
     };
 }
 
@@ -286,8 +274,9 @@ fn void theRefusedPreflightIsTheBare403WithVaryOrigin() @test
         HeaderPair[2] requestHeaderPairs;
         Request request;
         fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "OPTIONS", "https://evil.example", true);
-        String[1] allowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, allowedOriginTexts[..], seam);
+        String[1] allowedOriginTexts = { "https://example.com" };
+        CorsPolicy policy = { .allowed_origins = allowedOriginTexts[..] };
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
         assert(theClearBodyCountForTheTest == 1, "the refusal's empty body");
         assert(theRecordedStatusWriteForTheTest == 403, "the bare 403");
         assert(theRecordedCorsStampCount == 1, "one stamp only");
@@ -297,10 +286,9 @@ fn void theRefusedPreflightIsTheBare403WithVaryOrigin() @test
         // keeps its status and body answer — but takes the Vary stamp.
         resetTheMiddlewareRecording();
         theCarriesAStatusAnswerForTheTest = 1;
-        String[1] meteredAllowedOriginTexts = { "https://alugue.io" };
-        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, meteredAllowedOriginTexts[..], seam);
+        writeTheCorsHeadersToTheResponse(&request, &scratchResponse, &policy, seam);
         assert(theRecordedStatusWriteForTheTest == 0, "the metered preflight keeps its 429");
-        assert(theClearBodyCountForTheTest == 1, "the limiter's envelope stays the body answer");
+        assert(theClearBodyCountForTheTest == 1, "the limiter's error body stays the body answer");
         assert(theRecordedCorsStampCount == 1 && corsStamp(0) == "vary=Origin", "the Vary stamp still rides");
     };
 }
@@ -316,7 +304,7 @@ fn void theAccessLogLineIsTheRegisteredShape() @test
         Request request;
         fillTheMiddlewareRequest(&request, requestHeaderPairs[..], "GET", "", false);
         writeTheAccessLogLine("24cd659627602306000000000000001a", &request, 200, 3, &recordTheAccessLogLine);
-        assert(theRecordedAccessLogLineForTheTest == "access request_id=24cd659627602306000000000000001a method=GET path=/br/api/listings status=200 duration_ms=3", "the registered line, byte for byte");
+        assert(theRecordedAccessLogLineForTheTest == "access request_id=24cd659627602306000000000000001a method=GET path=/v1/items status=200 duration_ms=3", "the registered line, byte for byte");
     };
 }
 
@@ -325,11 +313,11 @@ fn void theAccessLogRedactsTheAttackerFields() @test
     @pool()
     {
         resetTheMiddlewareRecording();
-        // The audit's B5 finding: a target with a literal LF must not forge
-        // an extra log line. Every byte below 0x20 (and 0x7F) becomes '_'.
-        Request forgedRequest = { .methodText = "GE\nT-fake status=999", .targetPath = "/br/api/listings\naccess request_id=forged", .httpVersionText = "HTTP/1.1" };
+        // A target with a literal LF must not forge an extra log line.
+        // Every byte below 0x20 (and 0x7F) becomes '_'.
+        Request forgedRequest = { .methodText = "GE\nT-fake status=999", .targetPath = "/v1/items\naccess request_id=forged", .httpVersionText = "HTTP/1.1" };
         writeTheAccessLogLine("id", &forgedRequest, 200, 0, &recordTheAccessLogLine);
-        assert(theRecordedAccessLogLineForTheTest == "access request_id=id method=GE_T-fake status=999 path=/br/api/listings_access request_id=forged status=200 duration_ms=0", "the newline became an underscore, the line stayed one");
+        assert(theRecordedAccessLogLineForTheTest == "access request_id=id method=GE_T-fake status=999 path=/v1/items_access request_id=forged status=200 duration_ms=0", "the newline became an underscore, the line stayed one");
     };
 }
 
@@ -357,10 +345,10 @@ fn void theAccessLogHandlesTheMissingPieces() @test
 
 fn void theOriginMembershipIsExact() @test
 {
-    String[2] allowedOriginTexts = { "https://alugue.io", "https://app.alugue.io" };
-    assert(checkIfTheOriginIsAllowed("https://alugue.io", allowedOriginTexts[..]), "the listed origin");
-    assert(checkIfTheOriginIsAllowed("https://app.alugue.io", allowedOriginTexts[..]), "the second listed origin");
-    assert(!checkIfTheOriginIsAllowed("https://alugue.io.evil.example", allowedOriginTexts[..]), "a suffix forgery is not a member");
-    assert(!checkIfTheOriginIsAllowed("https://alugue.io/", allowedOriginTexts[..]), "a trailing slash is not a member");
+    String[2] allowedOriginTexts = { "https://example.com", "https://app.example.com" };
+    assert(checkIfTheOriginIsAllowed("https://example.com", allowedOriginTexts[..]), "the listed origin");
+    assert(checkIfTheOriginIsAllowed("https://app.example.com", allowedOriginTexts[..]), "the second listed origin");
+    assert(!checkIfTheOriginIsAllowed("https://example.com.evil.example", allowedOriginTexts[..]), "a suffix forgery is not a member");
+    assert(!checkIfTheOriginIsAllowed("https://example.com/", allowedOriginTexts[..]), "a trailing slash is not a member");
     assert(!checkIfTheOriginIsAllowed("", allowedOriginTexts[..]), "the empty origin is not a member");
 }

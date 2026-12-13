@@ -1,39 +1,14 @@
 module foundation::http;
 
 
+import std::collections::maybe;
 import std::math;
 
-const long PAGINATION_DEFAULT_PAGE_SIZE = 12;
-const long PAGINATION_MAXIMUM_PAGE_SIZE = 300;
 
-
-alias ListEnvelopeRenderFn = fn String?(
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	long save_changes_result
-);
-alias ListPageWriteFn = fn void(HttpResponse* response, String envelope);
-alias ListPageErrorFn = fn void(HttpResponse* response, String frozen_reason);
-
-struct PaginationResponseSeam
-{
-	ListEnvelopeRenderFn render_the_envelope;
-	ListPageWriteFn write_the_plain_json_ok;
-	ListPageErrorFn write_the_internal_error;
-}
-
-const String PAGINATION_INTERNAL_ERROR_REASON_TEXT = "An error occurred.";
-
-
-fn long keep_the_result_limit_within_range(long requested_limit, long default_limit, long maximum_limit, bool has_requested_limit)
+fn long keep_the_result_limit_within_range(Maybe{long} requested_limit, long default_limit, long maximum_limit)
 {
 	long ceiling_limit = math::max(maximum_limit, 1L);
-	long chosen_limit  = default_limit;
-	if (has_requested_limit)
-	{
-		chosen_limit = requested_limit;
-	}
+	long chosen_limit  = requested_limit.get() ?? default_limit;
 	return math::clamp(chosen_limit, 1L, ceiling_limit);
 }
 
@@ -41,118 +16,3 @@ fn bool check_if_there_are_more_results(long fetched_count, long limit)
 {
 	return fetched_count > limit;
 }
-
-
-fn String? create_the_list_envelope_with_save_marker(
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	long save_changes_result,
-	ListEnvelopeRenderFn render_the_envelope
-) @private
-{
-	if (render_the_envelope == null)
-	{
-		return PAGINATION_ENVELOPE_REFUSED~;
-	}
-	return render_the_envelope(items_json, there_are_more_results, count_total, save_changes_result);
-}
-
-fn String? create_the_list_envelope(
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	ListEnvelopeRenderFn render_the_envelope
-)
-{
-	return create_the_list_envelope_with_save_marker(items_json, there_are_more_results, count_total, 0, render_the_envelope);
-}
-
-fn String? create_the_administrator_list_envelope(
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	ListEnvelopeRenderFn render_the_envelope
-)
-{
-	return create_the_list_envelope_with_save_marker(items_json, there_are_more_results, count_total, 1, render_the_envelope);
-}
-
-fn String create_the_list_envelope_or_empty(String items_json, bool there_are_more_results, long count_total)
-{
-	return create_the_list_envelope(
-		items_json,
-		there_are_more_results,
-		count_total,
-		&create_the_envelope_with_markers
-	) ?? "";
-}
-
-fn void write_the_rendered_envelope_to_the_response(
-	HttpResponse* response,
-	String envelope,
-	PaginationResponseSeam seam
-) @private
-{
-	if (seam.write_the_plain_json_ok != null)
-	{
-		seam.write_the_plain_json_ok(response, envelope);
-	}
-}
-
-fn void write_the_pagination_internal_error(HttpResponse* response, PaginationResponseSeam seam) @private
-{
-	if (seam.write_the_internal_error != null)
-	{
-		seam.write_the_internal_error(response, PAGINATION_INTERNAL_ERROR_REASON_TEXT);
-	}
-}
-
-fn void write_the_list_page_to_the_response(
-	HttpResponse* response,
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	PaginationResponseSeam seam
-)
-{
-	if (try envelope = create_the_list_envelope(items_json, there_are_more_results, count_total, seam.render_the_envelope))
-	{
-		write_the_rendered_envelope_to_the_response(response, envelope, seam);
-		return;
-	}
-	write_the_pagination_internal_error(response, seam);
-}
-
-fn void write_the_administrator_list_page_to_the_response(
-	HttpResponse* response,
-	String items_json,
-	bool there_are_more_results,
-	long count_total,
-	PaginationResponseSeam seam
-)
-{
-	if (try envelope = create_the_administrator_list_envelope(
-		items_json,
-		there_are_more_results,
-		count_total,
-		seam.render_the_envelope
-	))
-	{
-		write_the_rendered_envelope_to_the_response(response, envelope, seam);
-		return;
-	}
-	write_the_pagination_internal_error(response, seam);
-}
-
-fn void write_the_administrator_empty_list_page_to_the_response(HttpResponse* response, PaginationResponseSeam seam)
-{
-	if (try envelope = create_the_administrator_list_envelope("[]", false, 0, seam.render_the_envelope))
-	{
-		write_the_rendered_envelope_to_the_response(response, envelope, seam);
-		return;
-	}
-	write_the_pagination_internal_error(response, seam);
-}
-
-excuse { PAGINATION_ENVELOPE_REFUSED, }

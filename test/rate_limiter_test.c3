@@ -2,6 +2,7 @@ module foundation::http;
 
 import std::core::string;
 import std::os::env;
+import std::time;
 
 const int TABLE_FILL_BUCKET_COUNT = 110000;
 const int TEST_PERMIT_COUNT = 1000000;
@@ -24,7 +25,7 @@ fn void record_the_too_many_requests_refusal(HttpResponse* response, String froz
 fn int admit_one_caller(RateLimiter* rate_limiter, String peer_address, String edge_address)
 {
 	HttpResponse scratch_response = {};
-	Request request = { .method = "GET", .target_path = "/br/api/features", .http_version = "HTTP/1.1" };
+	Request request = { .method = "GET", .target_path = "/v1/items", .http_version = HttpVersion.HTTP_1_1 };
 	if (edge_address.len > 0)
 	{
 		HeaderPair[1] header_pair_list = { { .name = "cf-connecting-ip", .header_value = edge_address } };
@@ -38,7 +39,7 @@ fn int admit_one_caller(RateLimiter* rate_limiter, String peer_address, String e
 fn int admit_one_caller_through_the_forwarded_list(RateLimiter* rate_limiter, String peer_address, String forwarded_text)
 {
 	HttpResponse scratch_response = {};
-	Request request = { .method = "GET", .target_path = "/br/api/features", .http_version = "HTTP/1.1" };
+	Request request = { .method = "GET", .target_path = "/v1/items", .http_version = HttpVersion.HTTP_1_1 };
 	HeaderPair[1] header_pair_list = { { .name = "x-forwarded-for", .header_value = forwarded_text } };
 	request.header_pairs = header_pair_list[:1];
 	bool was_admitted = check_if_the_client_is_allowed_by_the_rate_limit(rate_limiter, &request, peer_address, &scratch_response, &record_the_too_many_requests_refusal);
@@ -68,7 +69,7 @@ fn void aFullTableRefusesOnlyTheNewcomer() @test
 		assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_CALLER_TEXT) == 200, "the tracked caller keeps its budget");
 		assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_NEVER_SEEN_TEXT) == 429, "the newcomer is refused at the ceiling");
 		assert(the_recorded_retry_after_seconds_for_the_test > 0, "the refusal promises a Retry-After");
-		assert(the_recorded_retry_after_seconds_for_the_test <= RATE_LIMIT_WINDOW_SECONDS + 1, "the Retry-After stays inside one window plus one");
+		assert(the_recorded_retry_after_seconds_for_the_test <= (long)(RATE_LIMIT_WINDOW / time::SEC) + 1, "the Retry-After stays inside one window plus one");
 		assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_CALLER_TEXT) == 200, "the tracked caller survives the refusal");
 
 		dispose_the_rate_limiter(rate_limiter);
@@ -101,7 +102,7 @@ fn void theSweepKeepsLiveBucketsAndTheirBudget() @test
 
 fn void theEdgeHeaderCountsOnlyFromAListedPeer() @test
 {
-	env::set_var("ALUGUE_TRUSTED_PROXIES", "203.0.113.7");
+	env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "203.0.113.7");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(!check_if_the_peer_may_name_the_caller("127.0.0.1"), "the unlisted peer may not name a caller");
 	assert(check_if_the_peer_may_name_the_caller("203.0.113.7"), "the listed proxy is honored");
@@ -113,13 +114,13 @@ fn void theEdgeHeaderCountsOnlyFromAListedPeer() @test
 	assert(admit_one_caller(rate_limiter, "127.0.0.1", PUBLIC_EDGE_THREE_TEXT) == 429, "the peer bucket is exhausted");
 
 	dispose_the_rate_limiter(rate_limiter);
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(false);
 }
 
 fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 {
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(check_if_the_peer_may_name_the_caller("127.0.0.1"), "the empty allow-list keeps the trust posture");
 	assert(!check_if_the_peer_may_name_the_caller("8.8.8.8"), "the empty allow-list never lets a public peer name a caller");
@@ -133,31 +134,31 @@ fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 	assert(admit_one_caller_through_the_forwarded_list(rate_limiter, "8.8.8.8", "1.1.1.2") == 429, "a public peer cannot buy a second bucket with a forwarded name");
 
 	dispose_the_rate_limiter(rate_limiter);
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(false);
 }
 
 fn void theAllowListMatchesACidrBlock() @test
 {
-	env::set_var("ALUGUE_TRUSTED_PROXIES", "203.0.113.0/24");
+	env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "203.0.113.0/24");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(check_if_the_peer_may_name_the_caller("203.0.113.7"), "inside the block");
 	assert(check_if_the_peer_may_name_the_caller("203.0.113.255"), "the block's last address");
 	assert(!check_if_the_peer_may_name_the_caller("203.0.114.1"), "outside the block");
 
-	env::set_var("ALUGUE_TRUSTED_PROXIES", " 198.51.100.1 , 2001:db8::/32 ");
+	env::set_var("HTTP_SERVER_TRUSTED_PROXIES", " 198.51.100.1 , 2001:db8::/32 ");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(check_if_the_peer_may_name_the_caller("198.51.100.1"), "the first entry");
 	assert(!check_if_the_peer_may_name_the_caller("198.51.100.2"), "the neighbor refuses");
 	assert(check_if_the_peer_may_name_the_caller("2001:db8:1234::9"), "inside the IPv6 block");
 	assert(!check_if_the_peer_may_name_the_caller("2001:db9::9"), "outside the IPv6 block");
 
-	env::set_var("ALUGUE_TRUSTED_PROXIES", "not-an-address,198.51.100.1");
+	env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "not-an-address,198.51.100.1");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	assert(check_if_the_peer_may_name_the_caller("198.51.100.1"), "the good entry survived the garbage");
 	assert(!check_if_the_peer_may_name_the_caller("127.0.0.1"), "loopback never sits on the list");
 
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(false);
 }
 
@@ -172,7 +173,7 @@ fn void theEdgeHeaderIsIgnoredWhenTrustIsOff() @test
 
 fn void theRightmostPublicForwardedEntryNamesTheCaller() @test
 {
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(true);
 	RateLimiter* rate_limiter = create_the_rate_limiter(2, true);
 	assert(rate_limiter != null, "the limiter builds");
@@ -183,7 +184,7 @@ fn void theRightmostPublicForwardedEntryNamesTheCaller() @test
 	assert(admit_one_caller_through_the_forwarded_list(rate_limiter, "127.0.0.1", "7.7.7.7, 9.9.9.9") == 429, "the third hit exhausts the bucket");
 	assert(admit_one_caller_through_the_forwarded_list(rate_limiter, "127.0.0.1", "203.0.113.5, 8.8.4.4") == 200, "the docs range falls to the next public entry");
 	dispose_the_rate_limiter(rate_limiter);
-	env::clear_var("ALUGUE_TRUSTED_PROXIES");
+	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
 	read_the_trusted_proxy_list_from_the_environment(false);
 }
 
@@ -310,45 +311,46 @@ fn void parsesTheAddressTexts() @test
 {
 	@pool()
 	{
-		AddressKey address_key = {};
+		AddressKey address_key = parse_the_address("8.8.8.8") ?? {};
 
-		assert(parse_the_address("8.8.8.8", &address_key) && address_key.address_byte_count == 4, "the plain IPv4 key");
-		assert((int)address_key.address_bytes[0] == 8 && (int)address_key.address_bytes[3] == 8, "the bytes land in order");
-		assert(!parse_the_address("010.1.1.1", &address_key), "a leading zero refuses (the alias attack)");
-		assert(!parse_the_address("256.1.1.1", &address_key), "an oversized component refuses");
-		assert(!parse_the_address("1.1.1", &address_key), "three components refuse");
-		assert(!parse_the_address("1.1.1.1.1", &address_key), "five components refuse");
-		assert(!parse_the_address("1.1.1.", &address_key), "a trailing dot refuses");
-		assert(!parse_the_address("", &address_key), "the empty text refuses");
-		assert(!parse_the_ipv4_text_into_the_key("fe80::1", &address_key), "an IPv6 text is no IPv4 to the IPv4 door");
+		assert(address_key.kind == AddressKind.IPV4, "the plain IPv4 key");
+		assert(address_key.address_bytes[0] == 8 && address_key.address_bytes[3] == 8, "the bytes land in order");
+		assert(!@ok(parse_the_address("010.1.1.1")), "a leading zero refuses (the alias attack)");
+		assert(!@ok(parse_the_address("256.1.1.1")), "an oversized component refuses");
+		assert(!@ok(parse_the_address("1.1.1")), "three components refuse");
+		assert(!@ok(parse_the_address("1.1.1.1.1")), "five components refuse");
+		assert(!@ok(parse_the_address("1.1.1.")), "a trailing dot refuses");
+		assert(!@ok(parse_the_address("")), "the empty text refuses");
+		assert(!@ok(parse_the_ipv4_text_into_the_key("fe80::1")), "an IPv6 text is no IPv4 to the IPv4 door");
 
-		assert(parse_the_address("::1", &address_key) && address_key.address_byte_count == 16, "the loopback spelling");
-		assert((int)address_key.address_bytes[15] == 1, "the last byte carries the one");
-		assert(parse_the_address("::", &address_key) && address_key.address_byte_count == 16, "the all-zero spelling");
-		assert(parse_the_address("2001:db8::1", &address_key), "the docs spelling");
-		assert(parse_the_address("1:2:3:4:5:6:7:8", &address_key), "the full spelling");
-		assert(!parse_the_address("1:2:3:4:5:6:7:8:9", &address_key), "nine groups refuse");
-		assert(!parse_the_address("1::2::3", &address_key), "two compressions refuse");
-		assert(!parse_the_address("1:2:", &address_key), "a trailing colon refuses");
-		assert(!parse_the_address(":1", &address_key), "a leading single colon refuses");
-		assert(!parse_the_address("1:::2", &address_key), "a triple colon refuses");
-		assert(!parse_the_address("12345::", &address_key), "five digits refuse");
-		assert(!parse_the_address("1:2:3:4:5:6:7:1.2.3.4", &address_key), "the tail cannot be the ninth group");
+		address_key = parse_the_address("::1") ?? {};
+		assert(address_key.kind == AddressKind.IPV6, "the loopback spelling");
+		assert(address_key.address_bytes[15] == 1, "the last byte carries the one");
+		address_key = parse_the_address("::") ?? {};
+		assert(address_key.kind == AddressKind.IPV6, "the all-zero spelling");
+		assert(@ok(parse_the_address("2001:db8::1")), "the docs spelling");
+		assert(@ok(parse_the_address("1:2:3:4:5:6:7:8")), "the full spelling");
+		assert(!@ok(parse_the_address("1:2:3:4:5:6:7:8:9")), "nine groups refuse");
+		assert(!@ok(parse_the_address("1::2::3")), "two compressions refuse");
+		assert(!@ok(parse_the_address("1:2:")), "a trailing colon refuses");
+		assert(!@ok(parse_the_address(":1")), "a leading single colon refuses");
+		assert(!@ok(parse_the_address("1:::2")), "a triple colon refuses");
+		assert(!@ok(parse_the_address("12345::")), "five digits refuse");
+		assert(!@ok(parse_the_address("1:2:3:4:5:6:7:1.2.3.4")), "the tail cannot be the ninth group");
 
-		assert(parse_the_address("::ffff:8.8.8.8", &address_key), "the mapped spelling parses");
-		assert(address_key.address_byte_count == 4, "the fold lands on IPv4");
-		assert((int)address_key.address_bytes[0] == 8 && (int)address_key.address_bytes[3] == 8, "the folded bytes are the IPv4 bytes");
-		assert(parse_the_address("::FFFF:8.8.8.8", &address_key) && address_key.address_byte_count == 4, "the upper-case mapped spelling folds too");
+		address_key = parse_the_address("::ffff:8.8.8.8") ?? {};
+		assert(address_key.kind == AddressKind.IPV4, "the mapped spelling parses");
+		assert(address_key.address_bytes[0] == 8 && address_key.address_bytes[3] == 8, "the folded bytes are the IPv4 bytes");
+		address_key = parse_the_address("::FFFF:8.8.8.8") ?? {};
+		assert(address_key.kind == AddressKind.IPV4, "the upper-case mapped spelling folds too");
 
-		AddressKey bucket_key = {};
-		parse_the_address("8.8.8.8", &bucket_key);
-		AddressKey mapped_bucket_key = {};
-		parse_the_address("::ffff:8.8.8.8", &mapped_bucket_key);
+		AddressKey bucket_key = parse_the_address("8.8.8.8") ?? {};
+		AddressKey mapped_bucket_key = parse_the_address("::ffff:8.8.8.8") ?? {};
 		assert(bucket_key == mapped_bucket_key, "the mapped fold shares the IPv4 bucket");
-		parse_the_address("2001:db8::1", &bucket_key);
-		assert(bucket_key.address_byte_count == 16, "the IPv6 key keeps the sixteen bytes");
-		assert(!parse_the_address("nowhere", &bucket_key), "the unparseable peer refuses");
-		bucket_key.address_byte_count = 0;
+		bucket_key = parse_the_address("2001:db8::1") ?? {};
+		assert(bucket_key.kind == AddressKind.IPV6, "the IPv6 key keeps the sixteen bytes");
+		assert(!@ok(parse_the_address("nowhere")), "the unparseable peer refuses");
+		bucket_key = {};
 		AddressKey empty_bucket_key = {};
 		assert(bucket_key == empty_bucket_key, "the empty key equals the zero key");
 	};

@@ -4,10 +4,25 @@ import std::core::string;
 import json_c3;
 
 const String EXTRACTOR_JSON_REJECTION_HEAD_TEXT = "Json deserialize error: ";
-const String EXTRACTOR_PARSE_EMPTY_TEXT     = "cannot parse integer from empty string";
-const String EXTRACTOR_PARSE_INVALID_TEXT   = "invalid digit found in string";
-const String EXTRACTOR_PARSE_TOO_LARGE_TEXT = "number too large to fit in target type";
-const String EXTRACTOR_PARSE_TOO_SMALL_TEXT = "number too small to fit in target type";
+excuse
+{
+	QUERY_INTEGER_EMPTY,
+	QUERY_INTEGER_INVALID_DIGIT,
+	QUERY_INTEGER_TOO_LARGE,
+	QUERY_INTEGER_TOO_SMALL,
+}
+
+fn String query_integer_parse_error_text(fault err) @private
+{
+	switch (err)
+	{
+		case QUERY_INTEGER_EMPTY:         return "cannot parse integer from empty string";
+		case QUERY_INTEGER_INVALID_DIGIT: return "invalid digit found in string";
+		case QUERY_INTEGER_TOO_LARGE:     return "number too large to fit in target type";
+		case QUERY_INTEGER_TOO_SMALL:     return "number too small to fit in target type";
+		default:                          return "invalid digit found in string";
+	}
+}
 const String EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT = "The request body is not valid JSON.";
 
 const sz EXTRACTOR_REJECTION_TEXT_CAPACITY = 256;
@@ -62,18 +77,15 @@ fn bool check_and_write_the_first_missing_body_field_rejection(
 	return true;
 }
 
-fn bool parse_the_query_integer(
+fn long? parse_the_query_integer(
 	String parameter_value,
 	long minimum_value,
-	long maximum_value,
-	long* out_number,
-	String* out_parse_error
+	long maximum_value
 ) @private
 {
 	if (parameter_value.len == 0)
 	{
-		*out_parse_error = EXTRACTOR_PARSE_EMPTY_TEXT;
-		return false;
+		return QUERY_INTEGER_EMPTY~;
 	}
 	String digit_run = parameter_value;
 	if (parameter_value[0] == '+' || parameter_value[0] == '-')
@@ -83,34 +95,26 @@ fn bool parse_the_query_integer(
 	bool is_digit_run_legal = digit_run.len != 0 && array::@all(digit_run, fn bool (char digit_byte, sz index) => digit_byte.is_digit());
 	if (!is_digit_run_legal)
 	{
-		*out_parse_error = EXTRACTOR_PARSE_INVALID_TEXT;
-		return false;
+		return QUERY_INTEGER_INVALID_DIGIT~;
 	}
 	long? parsed_number = parameter_value.to_long();
 	if (catch parsed_number)
 	{
-		*out_parse_error = EXTRACTOR_PARSE_TOO_LARGE_TEXT;
 		if (parameter_value[0] == '-')
 		{
-			*out_parse_error = EXTRACTOR_PARSE_TOO_SMALL_TEXT;
+			return QUERY_INTEGER_TOO_SMALL~;
 		}
-		return false;
+		return QUERY_INTEGER_TOO_LARGE~;
 	}
 	if (parsed_number < minimum_value)
 	{
-		*out_parse_error = EXTRACTOR_PARSE_TOO_SMALL_TEXT;
-		return false;
+		return QUERY_INTEGER_TOO_SMALL~;
 	}
 	if (parsed_number > maximum_value)
 	{
-		*out_parse_error = EXTRACTOR_PARSE_TOO_LARGE_TEXT;
-		return false;
+		return QUERY_INTEGER_TOO_LARGE~;
 	}
-	if (out_number != null)
-	{
-		*out_number = parsed_number;
-	}
-	return true;
+	return parsed_number;
 }
 
 fn bool check_and_write_the_query_integer_parse_rejection(
@@ -127,25 +131,28 @@ fn bool check_and_write_the_query_integer_parse_rejection(
 	{
 		return false;
 	}
-	bool was_found         = false;
-	String parameter_value = get_the_query_value(request, parameter_name, &was_found);
-	if (!was_found)
+	String? parameter_value = query{String}(request, parameter_name);
+	if (catch parameter_value)
 	{
 		return false;
 	}
-	String parse_error = "";
-	if (parse_the_query_integer(parameter_value, minimum_value, maximum_value, out_number, &parse_error))
+	long? parsed_number = parse_the_query_integer(parameter_value, minimum_value, maximum_value);
+	if (catch parse_fault = parsed_number)
 	{
-		return false;
+		String rejection = string::tformat("Query deserialize error: %s", query_integer_parse_error_text(parse_fault));
+		if (rejection.len >= EXTRACTOR_REJECTION_TEXT_CAPACITY)
+		{
+			return false;
+		}
+		if (write_the_rejection != null)
+		{
+			write_the_rejection(response, 400, rejection);
+		}
+		return true;
 	}
-	String rejection = string::tformat("Query deserialize error: %s", parse_error);
-	if (rejection.len >= EXTRACTOR_REJECTION_TEXT_CAPACITY)
+	if (out_number != null)
 	{
-		return false;
+		*out_number = parsed_number;
 	}
-	if (write_the_rejection != null)
-	{
-		write_the_rejection(response, 400, rejection);
-	}
-	return true;
+	return false;
 }

@@ -3,11 +3,14 @@ module foundation::http;
 
 import std::io;
 import std::collections::list;
+import std::collections::maybe;
 import std::core::ascii;
 import std::core::dstring;
 import std::core::mem;
 import std::core::string;
 import std::net::tcp;
+import std::time;
+import std::time::clock;
 import libc;
 import moka;
 import json_c3;
@@ -55,7 +58,7 @@ const CInt RESPONSE_SEND_FLAGS = env::LINUX ??? 0x4000 : 0;
 
 const int RESPONSE_MAXIMUM_HEADER_COUNT = 64;
 
-const long RESPONSE_SEND_TOTAL_DEADLINE_MILLISECONDS = 60 * 1000;
+const Duration RESPONSE_SEND_TOTAL_DEADLINE = time::MIN;
 
 enum PrebuiltStatusLine : int
 {
@@ -206,8 +209,7 @@ struct HttpResponse
 	int status;
 	List{HeaderPair} header_pairs;
 	DString body_buffer;
-	char[]* borrowed_body_bytes;
-	char[] borrowed_bytes_storage;
+	Maybe{char[]} borrowed_body_bytes;
 	CachedBody* cached_body;
 	CachedBodyReleaseFn release_the_cached_body;
 	bool has_unwritable_header;
@@ -219,8 +221,7 @@ fn HttpResponse* create_the_response()
 	response.status = 0;
 	response.header_pairs.init(tmem);
 	response.body_buffer = dstring::new(tmem);
-	response.borrowed_body_bytes = null;
-	response.borrowed_bytes_storage = (char[])"";
+	response.borrowed_body_bytes.reset();
 	response.cached_body = null;
 	response.release_the_cached_body = null;
 	response.has_unwritable_header = false;
@@ -230,8 +231,7 @@ fn HttpResponse* create_the_response()
 fn void write_the_borrowed_json_to_the_response(HttpResponse* response, int status, String json_body, String content_type)
 {
 	response.status = status;
-	response.borrowed_bytes_storage = json_body;
-	response.borrowed_body_bytes = &response.borrowed_bytes_storage;
+	response.borrowed_body_bytes.set(json_body);
 	response.body_buffer.clear();
 	response.body_buffer.append_char('B');
 	write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_TYPE, content_type);
@@ -261,7 +261,7 @@ fn void dispose_the_response(HttpResponse* response)
 	release_the_cached_body_of_the_response(response);
 	response.header_pairs = { };
 	response.body_buffer = { };
-	response.borrowed_body_bytes = null;
+	response.borrowed_body_bytes.reset();
 	response.cached_body = null;
 	response.release_the_cached_body = null;
 }
@@ -270,12 +270,12 @@ fn char[] read_the_body_bytes_of_the_response(HttpResponse* response)
 {
 	if (response == null)
 	{
-		return (char[])"";
+		return {};
 	}
 	char[] body_bytes = response.body_buffer.str_view();
-	if (response.borrowed_body_bytes != null && body_bytes.len > 0)
+	if (try borrowed = response.borrowed_body_bytes.get() && body_bytes.len > 0)
 	{
-		body_bytes = *response.borrowed_body_bytes;
+		body_bytes = borrowed;
 	}
 	return body_bytes;
 }
@@ -287,7 +287,7 @@ fn void clear_the_body_of_the_response(HttpResponse* response)
 		return;
 	}
 	response.body_buffer.clear();
-	response.borrowed_body_bytes = null;
+	response.borrowed_body_bytes.reset();
 }
 
 
@@ -330,7 +330,12 @@ fn void write_the_header_to_the_response(HttpResponse* response, String name, St
 	{
 		return;
 	}
-	response.header_pairs.push({ .name = name.copy(tmem), .header_value = value.copy(tmem) });
+	response.header_pairs.reserve(1);
+	Allocator header_allocator = response.header_pairs.allocator;
+	response.header_pairs.push({
+		.name = name.copy(header_allocator),
+		.header_value = value.copy(header_allocator),
+	});
 }
 
 fn void write_the_retry_after_header_to_the_response(HttpResponse* response, long retry_after_seconds)
@@ -351,7 +356,7 @@ fn void write_the_buffer_body_to_the_response(HttpResponse* response, int status
 	}
 	response.status = status;
 	response.body_buffer.clear();
-	response.borrowed_body_bytes = null;
+	response.borrowed_body_bytes.reset();
 	if (body.len > 0)
 	{
 		response.body_buffer.append(body);
@@ -398,14 +403,9 @@ fn void write_json_to_the_response(HttpResponse* response, int status, String js
 	write_the_header_to_the_response(response, RESPONSE_HEADER_VARY, RESPONSE_VARY_ACCEPT_ENCODING);
 }
 
-fn void write_the_ok_envelope(HttpResponse* response, String result_json)
-{
-	write_the_plain_json_to_the_response(response, HTTP_STATUS_OK, create_the_ok_envelope(result_json));
-}
-
 macro void @write_the_ok_json(HttpResponse* response, #value)
 {
-	write_the_ok_envelope(response, json_c3::to_json{$Typefrom($Typeof(#value))}(&#value));
+	write_the_plain_json_to_the_response(response, HTTP_STATUS_OK, json_c3::to_json{$Typefrom($Typeof(#value))}(&#value));
 }
 
 fn String to_json(Value* value)<Value>
@@ -428,59 +428,47 @@ fn void write_the_plain_json_to_the_response(HttpResponse* response, int status,
 	write_the_typed_json_body_to_the_response(response, status, json_body, RESPONSE_CONTENT_TYPE_PLAIN_JSON_TEXT);
 }
 
-fn String create_the_ok_envelope(String result_json)
+
+
+enum ErrorKind : int (int status_code)
 {
-	return create_the_envelope_with_markers(result_json, false, 0, 1) ?? "";
+	INVALID             { 400 },
+	UNAUTHORIZED        { 401 },
+	FORBIDDEN           { 403 },
+	NOT_FOUND           { 404 },
+	CONFLICT            { 409 },
+	INTERNAL            { 500 },
+	SERVICE_UNAVAILABLE { 503 },
 }
 
-
-enum ErrorKind : int
+struct ErrorBody
 {
-	INVALID,
-	UNAUTHORIZED,
-	FORBIDDEN,
-	NOT_FOUND,
-	CONFLICT,
-	INTERNAL,
-	SERVICE_UNAVAILABLE,
+	String error;
 }
 
 struct ErrorModel
 {
 	ErrorKind kind;
 	String message;
-	String* detail;
+	Maybe{String} detail;
 }
 
 const String RESPONSE_MESSAGE_INTERNAL_ERROR_TEXT = "An error occurred.";
 
-fn int get_the_status_number_of_the_error(ErrorModel* error) @private
+fn ErrorModel build_the_error_value(ErrorKind kind, String message, Maybe{String} detail) @private
 {
-	if (error == null)
-	{
-		return 500;
-	}
-	switch (error.kind)
-	{
-		case ErrorKind.INVALID: return 400;
-		case ErrorKind.UNAUTHORIZED: return 401;
-		case ErrorKind.FORBIDDEN: return 403;
-		case ErrorKind.NOT_FOUND: return 404;
-		case ErrorKind.CONFLICT: return 409;
-		case ErrorKind.INTERNAL: return 500;
-		default: return 503;
-	}
-}
-
-fn ErrorModel build_the_error_value(ErrorKind kind, String message, String* detail) @private
-{
-	ErrorModel error = { kind, message, detail };
-	return error;
+	return { kind, message, detail };
 }
 
 fn ErrorModel build_the_copied_error(ErrorKind kind, String reason) @private
 {
-	return build_the_error_value(kind, reason, null);
+	return build_the_error_value(kind, reason, maybe::EMPTY{String});
+}
+
+fn String render_the_error_body(String message)
+{
+	ErrorBody error_body = { .error = message };
+	return json_c3::to_json{ErrorBody}(&error_body);
 }
 
 fn void write_error_to_the_response(HttpResponse* response, ErrorModel* error)
@@ -489,13 +477,13 @@ fn void write_error_to_the_response(HttpResponse* response, ErrorModel* error)
 	{
 		return;
 	}
-	response.status = get_the_status_number_of_the_error(error);
+	response.status = error.kind.status_code;
 	clear_the_body_of_the_response(response);
-	if (response.status == 401)
+	if (error.kind == ErrorKind.UNAUTHORIZED)
 	{
 		return;
 	}
-	response.body_buffer.append(render_the_error_envelope(error.message));
+	response.body_buffer.append(render_the_error_body(error.message));
 	write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_TYPE, RESPONSE_CONTENT_TYPE_PLAIN_JSON_TEXT);
 }
 
@@ -539,7 +527,7 @@ fn void write_the_not_found_error_to_the_response(HttpResponse* response, String
 	ErrorModel not_found_error = build_the_error_value(
 		ErrorKind.NOT_FOUND,
 		string::tformat("%s not found.", missing_name),
-		null
+		maybe::EMPTY{String}
 	);
 	write_error_to_the_response(response, &not_found_error);
 }
@@ -551,8 +539,7 @@ fn void write_the_internal_error_to_the_response(HttpResponse* response, String 
 		return;
 	}
 	io::eprintn(reason);
-	String* detail_slot = @tclone(reason);
-	ErrorModel internal_error = build_the_error_value(ErrorKind.INTERNAL, RESPONSE_MESSAGE_INTERNAL_ERROR_TEXT, detail_slot);
+	ErrorModel internal_error = build_the_error_value(ErrorKind.INTERNAL, RESPONSE_MESSAGE_INTERNAL_ERROR_TEXT, maybe::value{String}(reason));
 	write_error_to_the_response(response, &internal_error);
 }
 
@@ -572,36 +559,47 @@ fn void write_the_unauthorized_error_to_the_response(HttpResponse* response)
 	{
 		return;
 	}
-	ErrorModel unauthorized_error = build_the_error_value(ErrorKind.UNAUTHORIZED, "", null);
+	ErrorModel unauthorized_error = build_the_error_value(ErrorKind.UNAUTHORIZED, "", maybe::EMPTY{String});
 	write_error_to_the_response(response, &unauthorized_error);
 }
 
 
 fn bool read_the_quality_value(String quality, double* out_quality_value) @private
 {
-	if (quality.len == 0)
+	if (quality.len == 0 || quality.len > 5)
 	{
 		return false;
 	}
-	bool saw_digit = false;
-	bool saw_dot = false;
-	foreach (ch : quality)
+	char first = quality[0];
+	if (first != '0' && first != '1')
 	{
-		if (ch.is_digit())
-		{
-			saw_digit = true;
-			continue;
-		}
-		if (ch == '.' && !saw_dot)
-		{
-			saw_dot = true;
-			continue;
-		}
 		return false;
 	}
-	if (!saw_digit)
+	if (quality.len > 1)
 	{
-		return false;
+		if (quality[1] != '.')
+		{
+			return false;
+		}
+		foreach (ch : quality[2..])
+		{
+			if (first == '1')
+			{
+				if (ch != '0')
+				{
+					return false;
+				}
+			}
+			else if (!ch.is_digit())
+			{
+				return false;
+			}
+		}
+	}
+	if (quality == "0.")
+	{
+		*out_quality_value = 0.0;
+		return true;
 	}
 	if (try parsed = quality.to_double())
 	{
@@ -665,6 +663,11 @@ fn bool check_if_the_accepted_encoding_wants_the_coding(String accepted_encoding
 			if (read_the_quality_value(quality_parameter, &parsed_quality_value))
 			{
 				quality_value = parsed_quality_value;
+				has_quality = true;
+			}
+			else
+			{
+				quality_value = 0.0;
 				has_quality = true;
 			}
 		}
@@ -741,13 +744,13 @@ fn void write_the_negotiated_body_to_the_response(Request* request, HttpResponse
 	String accepted_encoding = get_the_accepted_encoding(request);
 	if (check_if_the_brotli_copy_answers_the_caller(cached_body, accepted_encoding))
 	{
-		response.borrowed_body_bytes = &cached_body.brotli;
+		response.borrowed_body_bytes.set(cached_body.brotli);
 		write_the_header_to_the_response(response, RESPONSE_HEADER_CONTENT_ENCODING, RESPONSE_ENCODING_BROTLI_TEXT);
 		return;
 	}
 	if (cached_body.raw.len > 0)
 	{
-		response.borrowed_body_bytes = &cached_body.raw;
+		response.borrowed_body_bytes.set(cached_body.raw);
 	}
 }
 
@@ -756,7 +759,8 @@ fn int find_the_response_header_index(HttpResponse* response, String header_name
 {
 	foreach (int header_index, &header_pair : response.header_pairs.array_view())
 	{
-		if (header_pair.name.compare_to_ignore_case(header_name) == 0)
+		if (header_pair.name.compare_to_ignore_case(header_name) == 0
+			&& check_if_the_header_is_writable(header_pair.name, header_pair.header_value))
 		{
 			return header_index;
 		}
@@ -859,7 +863,7 @@ fn bool send_the_head_and_body_to_the_socket(TcpSocket* socket, char[] head_byte
 		socket,
 		head_bytes,
 		body_bytes,
-		get_the_monotonic_milliseconds() + RESPONSE_SEND_TOTAL_DEADLINE_MILLISECONDS
+		clock::now() + RESPONSE_SEND_TOTAL_DEADLINE
 	);
 }
 
@@ -867,14 +871,14 @@ fn bool send_the_head_and_body_to_the_socket_before(
 	TcpSocket* socket,
 	char[] head_bytes,
 	char[] body_bytes,
-	long send_deadline_milliseconds
+	Clock send_deadline
 ) @private
 {
 	sz sent_head_byte_count = 0;
 	sz sent_body_byte_count = 0;
 	while (sent_head_byte_count < head_bytes.len || sent_body_byte_count < body_bytes.len)
 	{
-		if (get_the_monotonic_milliseconds() >= send_deadline_milliseconds)
+		if (clock::now() >= send_deadline)
 		{
 			return false;
 		}
@@ -963,9 +967,9 @@ fn bool send_the_response_to_the_client_with_head_buffer(
 
 	char[] body_bytes = response.body_buffer.str_view();
 	sz body_byte_count = body_bytes.len;
-	if (response.borrowed_body_bytes != null && body_byte_count > 0)
+	if (try borrowed = response.borrowed_body_bytes.get() && body_byte_count > 0)
 	{
-		body_bytes = *response.borrowed_body_bytes;
+		body_bytes = borrowed;
 		body_byte_count = body_bytes.len;
 	}
 
@@ -995,7 +999,7 @@ fn void respond_with_the_rendered_body(HttpResponse* response, char[] raw_bytes,
 	}
 	response.status = HTTP_STATUS_OK;
 	response.body_buffer.clear();
-	response.borrowed_body_bytes = null;
+	response.borrowed_body_bytes.reset();
 	if (cached_body == null)
 	{
 		response.body_buffer.append_bytes(raw_bytes);

@@ -2,11 +2,11 @@ module foundation::http;
 
 import std::core::mem;
 
-fn void probe_handler(Request* request, HttpResponse* response, ApplicationState* application_state)
+fn void probe_handler(Request* request, HttpResponse* response, void* context)
 {
 	(void)request;
 	(void)response;
-	(void)application_state;
+	(void)context;
 }
 
 fn void registersAndMatchesTheRoute() @test
@@ -15,13 +15,13 @@ fn void registersAndMatchesTheRoute() @test
 	{
 		Router* router = create_the_router();
 		defer dispose_the_router(router);
-		assert(register_on_the_router(router, "GET", "/{market}/api/listings/{number}/depth", &probe_handler, null), "the route registers");
+		assert(register_on_the_router(router, "GET", "/{tenant}/v1/items/{number}/detail", &probe_handler, null), "the route registers");
 		Request* request = mem::tnew(Request);
-		*request = { .method = "GET", .http_version = "HTTP/1.1" };
-		assert(parse_the_request_target(request, "/br/api/listings/42/depth"), "the target parses");
+		*request = { .method = "GET", .http_version = HttpVersion.HTTP_1_1 };
+		assert(parse_the_request_target(request, "/acme/v1/items/42/detail"), "the target parses");
 		RouteMatch match;
 		assert(find_the_route_for_the_request(router, request, &match) != null, "the route matches");
-		assert(path{String}(request, "market") == "br", "the market route value answers");
+		assert(path{String}(request, "tenant") == "acme", "the tenant route value answers");
 		long* number = path{long*}(request, "number");
 		assert(number != null && *number == 42, "the number route value parses");
 		assert(path{String}(request, "missing") == "", "an absent route value answers empty");
@@ -33,11 +33,11 @@ fn void theQueryCollectionAnswersPresenceAndNumbers() @test
 	@pool()
 	{
 		Request* request = mem::tnew(Request);
-		*request = { .method = "GET", .http_version = "HTTP/1.1" };
+		*request = { .method = "GET", .http_version = HttpVersion.HTTP_1_1 };
 		request.query = { .request = request };
-		request.query_string = "lat=-16.87&limit=5";
-		assert(request.query.contains("lat"), "the present key answers");
-		assert(!request.query.contains("lng"), "the absent key refuses");
+		request.query_string = "x=-10.5&limit=5";
+		assert(request.query.contains("x"), "the present key answers");
+		assert(!request.query.contains("y"), "the absent key refuses");
 		assert((request.query["limit"].to_long() ?? -1) == 5, "the whole number parses");
 		assert(path{String}(request, "missing") == "", "an absent route value answers empty");
 	};

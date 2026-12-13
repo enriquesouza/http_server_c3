@@ -9,7 +9,7 @@ fn Request* read_the_hardening_probe(String request_bytes, RequestRefusalKind* o
 	CannedRequestBytes canned = { .bytes = request_bytes };
 	RequestReader* reader     = create_the_request_reader(&canned, &serve_the_canned_request_bytes, null);
 	defer dispose_the_request_reader(reader);
-	Request* request = read_the_request(reader, SERVER_MAXIMUM_BODY_BYTE_COUNT);
+	Request* request = read_the_request(reader, SERVER_DEFAULT_BODY_BYTE_LIMIT) ?? null;
 	*out_refusal_kind = reader.last_refusal_kind;
 	return request;
 }
@@ -97,29 +97,9 @@ fn void theBodyLimitIsDecidedBeforeTheBodyIsRead() @test
 		CannedRequestBytes canned = { .bytes = "POST /a HTTP/1.1\r\nHost: a\r\nContent-Length: 5\r\n\r\nhello" };
 		RequestReader* reader     = create_the_request_reader(&canned, &serve_the_canned_request_bytes, null);
 		defer dispose_the_request_reader(reader);
-		reader.body_limit_fn = &answer_the_tiny_body_limit;
-		assert(read_the_request(reader, SERVER_UPLOAD_BODY_BYTE_COUNT) == null, "the per route limit refuses the body");
+		ServerConfiguration configuration = { .maximum_body_byte_limit = 16 * 1024 * 1024, .body_limit_fn = &answer_the_tiny_body_limit };
+		assert(!@ok(read_the_configured_request(reader, &configuration)), "the per request limit refuses the body");
 		assert(reader.last_refusal_kind == RequestRefusalKind.BODY_TOO_LARGE, "the refusal is the too large body");
-	};
-}
-
-fn void theUploadRouteAcceptsABodyPastTheStandardCeiling() @test
-{
-	@pool()
-	{
-		DString request_text = dstring::temp();
-		sz body_byte_count = SERVER_MAXIMUM_BODY_BYTE_COUNT + 1;
-		request_text.appendf("POST /br/api/listings/files HTTP/1.1\r\nHost: a\r\nContent-Length: %d\r\n\r\n", body_byte_count);
-		for (sz byte_index = 0; byte_index < body_byte_count; byte_index++)
-		{
-			request_text.append_char('x');
-		}
-		CannedRequestBytes canned = { .bytes = request_text.str_view() };
-		RequestReader* reader     = create_the_request_reader(&canned, &serve_the_canned_request_bytes, null);
-		defer dispose_the_request_reader(reader);
-		reader.body_limit_fn = &get_the_body_byte_count_cap_for_the_request;
-		Request* request = read_the_request(reader, SERVER_UPLOAD_BODY_BYTE_COUNT);
-		assert(request != null && request.body_bytes.len == body_byte_count, "the upload route reads past the two megabyte search ceiling");
 	};
 }
 
@@ -153,18 +133,19 @@ fn void theResponseHeaderRefusesNulAndInvalidNames() @test
 	};
 }
 
-fn void thePhotoPathRefusesEscapesAndDotFiles() @test
+fn void theStaticPathRefusesEscapesAndDotFiles() @test
 {
 	@pool()
 	{
-		StaticFiles* static_files = create_the_static_files("/srv/photos/");
+		StaticFiles* static_files = create_the_static_files("/static/", "/srv/files/") ?? null;
+		assert(static_files != null, "the static files are created");
 		defer dispose_the_static_files(static_files);
-		assert(!@ok(build_the_photo_file_path(static_files, "/fotos/../etc/passwd")), "the parent segment is refused");
-		assert(!@ok(build_the_photo_file_path(static_files, "/fotos/.env")), "a dot file is refused");
-		assert(!@ok(build_the_photo_file_path(static_files, "/fotos/a//b.jpg")), "an empty segment is refused");
-		assert(!@ok(build_the_photo_file_path(static_files, "/fotos/%2e%2e/x")), "an encoded segment is refused");
-		assert(!@ok(build_the_photo_file_path(static_files, "/fotos/")), "the bare prefix is refused");
-		assert((build_the_photo_file_path(static_files, "/fotos/a/b.jpg") ?? "") == "/srv/photos/a/b.jpg", "a plain photo path joins under the root");
+		assert(!@ok(build_the_static_file_path(static_files, "/static/../etc/passwd")), "the parent segment is refused");
+		assert(!@ok(build_the_static_file_path(static_files, "/static/.env")), "a dot file is refused");
+		assert(!@ok(build_the_static_file_path(static_files, "/static/a//b.jpg")), "an empty segment is refused");
+		assert(!@ok(build_the_static_file_path(static_files, "/static/%2e%2e/x")), "an encoded segment is refused");
+		assert(!@ok(build_the_static_file_path(static_files, "/static/")), "the bare prefix is refused");
+		assert((build_the_static_file_path(static_files, "/static/a/b.jpg") ?? "") == "/srv/files/a/b.jpg", "a plain static path joins under the root");
 	};
 }
 
@@ -172,21 +153,22 @@ fn void theStaticFileServesItsBytesWithStatus200() @test
 {
 	@pool()
 	{
-		String probe_path = "build/static_probe_photo.png";
+		String probe_path = "build/static_probe_file.png";
 		File? probe_file = file::open(probe_path, "wb");
-		assert(@ok(probe_file), "the probe photo opens for writing");
+		assert(@ok(probe_file), "the probe file opens for writing");
 		(void)probe_file.write((char[])"pixels");
 		(void)probe_file.close();
 		defer (void)file::delete(probe_path);
-		StaticFiles* static_files = create_the_static_files("build");
+		StaticFiles* static_files = create_the_static_files("/static/", "build") ?? null;
+		assert(static_files != null, "the static files are created");
 		defer dispose_the_static_files(static_files);
 		Request* request = mem::tnew(Request);
-		*request = { .method = "GET", .http_version = "HTTP/1.1" };
-		assert(parse_the_request_target(request, "/fotos/static_probe_photo.png"), "the photo target parses");
+		*request = { .method = "GET", .http_version = HttpVersion.HTTP_1_1 };
+		assert(parse_the_request_target(request, "/static/static_probe_file.png"), "the static target parses");
 		HttpResponse* response = create_the_response();
 		serve_the_static_file(static_files, request, response);
-		assert(response.status == 200, "the photo answers 200");
-		assert((String)read_the_body_bytes_of_the_response(response) == "pixels", "the photo bytes survive the status write");
+		assert(response.status == 200, "the static file answers 200");
+		assert((String)read_the_body_bytes_of_the_response(response) == "pixels", "the file bytes survive the status write");
 		dispose_the_response(response);
 	};
 }
@@ -200,7 +182,7 @@ fn void theLoginEmailKeyIsBounded() @test
 		{
 			long_email.append_char('A');
 		}
-		String email_key = build_the_email_key(long_email.str_view());
+		String email_key = build_the_email_key(tmem, long_email.str_view());
 		assert(email_key.len == LOGIN_THROTTLE_MAXIMUM_EMAIL_BYTE_COUNT, "a flood email keys at the ceiling");
 		assert(email_key[0] == 'a', "the key is folded to lowercase");
 	};
@@ -208,35 +190,42 @@ fn void theLoginEmailKeyIsBounded() @test
 
 fn void theSharedAddressSpaceIsNotPublic() @test
 {
-	AddressKey address_key = {};
-	assert(parse_the_address("100.64.1.1", &address_key), "the carrier address parses");
+	AddressKey address_key = parse_the_address("100.64.1.1") ?? {};
+	assert(address_key.kind == AddressKind.IPV4, "the carrier address parses");
 	assert(!check_if_the_address_is_public_unicast(&address_key), "the carrier grade NAT space never names a caller");
-	assert(parse_the_address("100.128.0.1", &address_key), "the neighbour address parses");
+	address_key = parse_the_address("100.128.0.1") ?? {};
+	assert(address_key.kind == AddressKind.IPV4, "the neighbour address parses");
 	assert(check_if_the_address_is_public_unicast(&address_key), "the space past the /10 is public");
 }
 
-fn void theOkEnvelopeComesFromJsonC3WithTheFrozenBytes() @test
+struct OkJsonProbe
+{
+	long id;
+	String name;
+}
+
+fn void theOkJsonComesFromJsonC3WithTheFrozenBytes() @test
 {
 	@pool()
 	{
 		HttpResponse* response = create_the_response();
-		write_the_ok_envelope(response, "{\"id\":1}");
-		assert((String)read_the_body_bytes_of_the_response(response) == "{\"error_message\":null,\"result\":{\"id\":1},\"has_more\":false,\"count_total\":0,\"save_changes_result\":1,\"type\":\"\"}", "the filled envelope keeps its bytes");
-		assert(get_the_response_header_for_the_test(response, "content-type") == "application/json", "the envelope is plain json");
-		write_the_ok_envelope(response, "");
-		assert((String)read_the_body_bytes_of_the_response(response) == "{\"error_message\":null,\"result\":null,\"has_more\":false,\"count_total\":0,\"save_changes_result\":1,\"type\":\"\"}", "the empty result is null");
+		OkJsonProbe probe = { .id = 1, .name = "item" };
+		@write_the_ok_json(response, probe);
+		assert(response.status == 200, "the ok json answers 200");
+		assert((String)read_the_body_bytes_of_the_response(response) == "{\"id\":1,\"name\":\"item\"}", "the value is written as its own json, with no wrapper");
+		assert(get_the_response_header_for_the_test(response, "content-type") == "application/json", "the ok json is plain json");
 		dispose_the_response(response);
 	};
 }
 
-fn void theErrorEnvelopeEscapesTheMessageThroughJsonC3() @test
+fn void theErrorBodyEscapesTheMessageThroughJsonC3() @test
 {
 	@pool()
 	{
 		HttpResponse* response = create_the_response();
 		write_the_invalid_error_to_the_response(response, "bad \"quote\"\n</script>");
 		String body = (String)read_the_body_bytes_of_the_response(response);
-		assert(body.starts_with("{\"error_message\":\"bad \\\"quote\\\"\\n</script>\""), "the message is escaped by json_c3, never spliced");
+		assert(body == "{\"error\":\"bad \\\"quote\\\"\\n</script>\"}", "the message is escaped by json_c3, never spliced");
 		dispose_the_response(response);
 	};
 }

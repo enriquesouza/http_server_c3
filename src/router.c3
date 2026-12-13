@@ -7,7 +7,7 @@ import std::core::mem;
 const int ROUTER_MAXIMUM_ROUTE_COUNT     = 192;
 const int ROUTER_MAXIMUM_ALLOWED_METHODS = 8;
 
-alias RouteHandler = fn void(Request* request, HttpResponse* response, ApplicationState* application_state);
+alias RouteHandler = fn void(Request* request, HttpResponse* response, void* context);
 
 enum RouteMatchKind : int
 {
@@ -76,6 +76,11 @@ fn bool read_the_number_segment(String segment, long* out_number) @private
 	return false;
 }
 
+fn bool check_if_the_segment_is_a_parameter(String segment) @private
+{
+	return segment.len >= 3 && segment[0] == '{' && segment[^1] == '}';
+}
+
 fn bool check_if_the_segment_matches(
 	String pattern_segment,
 	String path_segment,
@@ -86,10 +91,6 @@ fn bool check_if_the_segment_matches(
 	if (path_segment.len == 0)
 	{
 		return false;
-	}
-	if (pattern_segment == "{market}")
-	{
-		return path_segment.len < 16;
 	}
 	if (pattern_segment == "{number}")
 	{
@@ -109,7 +110,7 @@ fn bool check_if_the_segment_matches(
 		}
 		return true;
 	}
-	if (pattern_segment.len >= 3 && pattern_segment[0] == '{' && pattern_segment[pattern_segment.len - 1] == '}')
+	if (check_if_the_segment_is_a_parameter(pattern_segment))
 	{
 		return true;
 	}
@@ -143,7 +144,7 @@ fn bool check_if_the_pattern_matches(
 		{
 			return false;
 		}
-		if (route_row.pattern_segments[segment_index][0] == '{')
+		if (check_if_the_segment_is_a_parameter(route_row.pattern_segments[segment_index]))
 		{
 			parameter_index = parameter_index + 1;
 		}
@@ -197,8 +198,8 @@ fn bool register_on_the_router(
 	route_row.handler_function = handler_function;
 	route_row.rate_limiter = rate_limiter;
 	String[REQUEST_MAXIMUM_PATH_PART_COUNT] split_segments;
-	int split_segment_count = split_the_path_into_segments(route_row.pattern, split_segments[0..]);
-	if (split_segment_count < 0)
+	int? split_segment_count = split_the_path_into_segments(route_row.pattern, split_segments[0..]);
+	if (catch split_segment_count)
 	{
 		route_row.method.free(mem);
 		route_row.pattern.free(mem);
@@ -209,7 +210,7 @@ fn bool register_on_the_router(
 	foreach (segment_index, segment : split_segments[:split_segment_count])
 	{
 		route_row.pattern_segments[segment_index] = segment;
-		if (segment[0] != '{')
+		if (!check_if_the_segment_is_a_parameter(segment))
 		{
 			literal_segment_count = literal_segment_count + 1;
 		}
@@ -230,7 +231,7 @@ fn RouteHandler find_the_route_for_the_request(Router* router, Request* request,
 	out_match.rate_limiter = null;
 	clear_the_route_match_slots(out_match);
 	out_match.allowed_method_count = 0;
-	String[] segments           =  request.path_parts[0..request.path_part_count];
+	String[] segments           =  request.path_parts[:request.path_part_count];
 	int segment_count            =  request.path_part_count;
 	int most_literal_segment_count = -1;
 	bool did_the_path_match_some_row =  false;
@@ -243,7 +244,7 @@ fn RouteHandler find_the_route_for_the_request(Router* router, Request* request,
 			continue;
 		}
 		int literal_segment_count = 0;
-		if (!check_if_the_pattern_matches(route_row, segments[0..], segment_count, &candidate_match, &literal_segment_count))
+		if (!check_if_the_pattern_matches(route_row, segments, segment_count, &candidate_match, &literal_segment_count))
 		{
 			continue;
 		}
@@ -267,6 +268,9 @@ fn RouteHandler find_the_route_for_the_request(Router* router, Request* request,
 		if (chosen_route_row == null && check_if_the_method_matches(route_row, request))
 		{
 			chosen_route_row = route_row;
+			out_match.path_number = candidate_match.path_number;
+			out_match.path_number_parse_failure_parameter_index = candidate_match.path_number_parse_failure_parameter_index;
+			out_match.path_number_parse_failure_segment = candidate_match.path_number_parse_failure_segment;
 		}
 	}
 	if (!did_the_path_match_some_row)
@@ -291,7 +295,7 @@ fn void fill_the_route_values(Request* request, RouteRow* route_row) @private
 	request.route_value_count = 0;
 	foreach (index, pattern_segment : route_row.pattern_segments[:route_row.pattern_segment_count])
 	{
-		if (pattern_segment.len >= 3 && pattern_segment[0] == '{')
+		if (check_if_the_segment_is_a_parameter(pattern_segment))
 		{
 			request.route_value_slots[request.route_value_count] = {
 				.name = pattern_segment[1:pattern_segment.len - 2],

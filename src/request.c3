@@ -6,6 +6,7 @@ import std::core::string;
 import std::core::types;
 import std::core::mem;
 import std::collections::list;
+import std::collections::maybe;
 import std::math;
 import std::net::url;
 import std::time;
@@ -23,12 +24,12 @@ const int REQUEST_MAXIMUM_PATH_PART_COUNT = 12;
 
 const sz REQUEST_READ_SCRATCH_BYTE_COUNT = 8 * 1024;
 
-const long REQUEST_ARRIVAL_DEADLINE_MILLISECONDS = 3 * 1000;
+const Duration REQUEST_ARRIVAL_DEADLINE = 3 * time::SEC;
 
-const long REQUEST_HEADER_DEADLINE_MILLISECONDS = 5 * 1000;
+const Duration REQUEST_HEADER_DEADLINE = 5 * time::SEC;
 
 const sz REQUEST_BODY_MINIMUM_THROUGHPUT_BYTES_PER_SECOND = 16 * 1024;
-const long REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS     = 120 * 1000;
+const Duration REQUEST_BODY_DEADLINE_CEILING = 120 * time::SEC;
 
 const int REQUEST_MAXIMUM_TRAILER_COUNT = 100;
 
@@ -71,12 +72,18 @@ struct QueryCollection
 	Request* request;
 }
 
+enum HttpVersion : (String text)
+{
+	HTTP_1_0 { "HTTP/1.0" },
+	HTTP_1_1 { "HTTP/1.1" },
+}
+
 struct Request
 {
 	String method;
 	String target_path;
 	String query_string;
-	String http_version;
+	HttpVersion http_version;
 	HeaderPair[] header_pairs;
 	char[] body_bytes;
 	bool keep_alive;
@@ -103,9 +110,11 @@ enum RequestRefusalKind : int
 	ARENA_EXHAUSTED,
 }
 
-alias ByteSourceFn = fn sz(void* source_context, char[] destination, long maximum_wait_milliseconds);
+excuse { REQUEST_SOURCE_TIMED_OUT, REQUEST_SOURCE_FAILED, REQUEST_SINK_FAILED }
 
-alias ByteSinkFn = fn sz(void* sink_context, String bytes);
+alias ByteSourceFn = fn sz?(void* source_context, char[] destination, Duration maximum_wait);
+
+alias ByteSinkFn = fn sz?(void* sink_context, String bytes);
 
 alias BodyLimitFn = fn sz(Request* request);
 
@@ -119,8 +128,7 @@ struct RequestReader
 	List{char} pending_buffer;
 	sz consumed_byte_count;
 
-	long phase_started_milliseconds;
-	long phase_deadline_milliseconds;
+	Maybe{Clock} phase_deadline;
 
 	RequestRefusalKind last_refusal_kind;
 }
@@ -134,12 +142,6 @@ enum BodyReadOutcome : int
 }
 
 
-fn long get_the_monotonic_milliseconds() @private
-{
-	return ((NanoDuration)clock::now()).to_ms();
-}
-
-
 fn RequestReader* create_the_request_reader(void* source_context, ByteSourceFn source_read_fn, ByteSinkFn continue_write_fn)
 {
 	RequestReader* reader = mem::new(RequestReader);
@@ -149,8 +151,7 @@ fn RequestReader* create_the_request_reader(void* source_context, ByteSourceFn s
 	reader.body_limit_fn = null;
 	reader.pending_buffer.init(mem);
 	reader.consumed_byte_count = 0;
-	reader.phase_started_milliseconds = 0;
-	reader.phase_deadline_milliseconds = 0;
+	reader.phase_deadline.reset();
 	reader.last_refusal_kind = RequestRefusalKind.NONE;
 	return reader;
 }
@@ -165,64 +166,70 @@ fn void dispose_the_request_reader(RequestReader* reader)
 	mem::free(reader);
 }
 
-fn void arm_the_read_phase(RequestReader* reader, long budget_milliseconds) @private
+fn void arm_the_read_phase(RequestReader* reader, Duration budget) @private
 {
-	reader.phase_started_milliseconds = get_the_monotonic_milliseconds();
-	reader.phase_deadline_milliseconds = reader.phase_started_milliseconds + budget_milliseconds;
+	reader.phase_deadline.set(clock::now() + budget);
 }
 
 fn void disarm_the_read_phase(RequestReader* reader) @private
 {
-	reader.phase_started_milliseconds = 0;
-	reader.phase_deadline_milliseconds = 0;
+	reader.phase_deadline.reset();
 }
 
-fn long get_the_remaining_phase_milliseconds(RequestReader* reader) @private
+fn Duration get_the_remaining_phase_duration(RequestReader* reader) @private
 {
-	if (reader.phase_deadline_milliseconds == 0)
+	if (try deadline = reader.phase_deadline.get())
 	{
-		return 0;
+		return deadline.nano_diff(clock::now()).to_duration();
 	}
-	return reader.phase_deadline_milliseconds - get_the_monotonic_milliseconds();
+	return time::DURATION_ZERO;
 }
 
-fn int receive_once_into_the_buffer(RequestReader* reader) @private
+enum ReceiveOutcome : int @private
+{
+	RECEIVED,
+	EOF,
+	TIMED_OUT,
+	FAILED,
+}
+
+fn ReceiveOutcome receive_once_into_the_buffer(RequestReader* reader) @private
 {
 	while (true)
 	{
-		long remaining_milliseconds = get_the_remaining_phase_milliseconds(reader);
-		if (remaining_milliseconds <= 0)
+		Duration remaining = get_the_remaining_phase_duration(reader);
+		if (remaining <= time::DURATION_ZERO)
 		{
-			return -2;
+			return ReceiveOutcome.TIMED_OUT;
 		}
 		char[REQUEST_READ_SCRATCH_BYTE_COUNT] scratch_bytes;
-		sz received_byte_count = reader.source_read_fn(reader.source_context, scratch_bytes[0..], remaining_milliseconds);
+		sz? received_byte_count = reader.source_read_fn(reader.source_context, scratch_bytes[..], remaining);
+		if (catch err = received_byte_count)
+		{
+			if (err == REQUEST_SOURCE_TIMED_OUT)
+			{
+				if (get_the_remaining_phase_duration(reader) > time::DURATION_ZERO)
+				{
+					continue;
+				}
+				return ReceiveOutcome.TIMED_OUT;
+			}
+			return ReceiveOutcome.FAILED;
+		}
 		if (received_byte_count > 0)
 		{
 			reader.pending_buffer.push_all(scratch_bytes[:received_byte_count]);
-			return 1;
+			return ReceiveOutcome.RECEIVED;
 		}
-		if (received_byte_count == 0)
-		{
-			return 0;
-		}
-		if (received_byte_count == -2)
-		{
-			if (get_the_remaining_phase_milliseconds(reader) > 0)
-			{
-				continue;
-			}
-			return -2;
-		}
-		return -1;
+		return ReceiveOutcome.EOF;
 	}
 }
 
 fn bool refill_until_the_buffer_holds(RequestReader* reader, sz needed_byte_count) @private
 {
-	while ((sz)reader.pending_buffer.len() < needed_byte_count)
+	while (reader.pending_buffer.len() < needed_byte_count)
 	{
-		if (receive_once_into_the_buffer(reader) != 1)
+		if (receive_once_into_the_buffer(reader) != ReceiveOutcome.RECEIVED)
 		{
 			return false;
 		}
@@ -250,29 +257,45 @@ fn void drop_the_consumed_bytes(RequestReader* reader) @private
 }
 
 
-fn int wait_for_the_request_line_start(RequestReader* reader) @private
+enum RequestStartOutcome : int @private
 {
-	if ((sz)reader.pending_buffer.len() > reader.consumed_byte_count)
-	{
-		return 1;
-	}
-	arm_the_read_phase(reader, REQUEST_ARRIVAL_DEADLINE_MILLISECONDS);
-	int receive_result = receive_once_into_the_buffer(reader);
-	disarm_the_read_phase(reader);
-	if (receive_result == 1)
-	{
-		return 1;
-	}
-	if (receive_result == -2)
-	{
-		return 0;
-	}
-	return -1;
+	READY,
+	TIMED_OUT,
+	CLOSED,
 }
 
-fn long read_the_header_section(RequestReader* reader) @private
+fn RequestStartOutcome wait_for_the_request_line_start(RequestReader* reader) @private
 {
-	arm_the_read_phase(reader, REQUEST_HEADER_DEADLINE_MILLISECONDS);
+	if (reader.pending_buffer.len() > reader.consumed_byte_count)
+	{
+		return RequestStartOutcome.READY;
+	}
+	arm_the_read_phase(reader, REQUEST_ARRIVAL_DEADLINE);
+	ReceiveOutcome receive_result = receive_once_into_the_buffer(reader);
+	disarm_the_read_phase(reader);
+	switch (receive_result)
+	{
+		case ReceiveOutcome.RECEIVED:
+			return RequestStartOutcome.READY;
+		case ReceiveOutcome.TIMED_OUT:
+			return RequestStartOutcome.TIMED_OUT;
+		case ReceiveOutcome.EOF:
+		case ReceiveOutcome.FAILED:
+			return RequestStartOutcome.CLOSED;
+	}
+}
+
+excuse
+{
+	HEADER_READ_FAILED,
+	HEADER_PHASE_TIMED_OUT,
+	REQUEST_LINE_TOO_LONG,
+	HEADER_SECTION_TOO_LARGE,
+}
+
+fn sz? read_the_header_section(RequestReader* reader) @private
+{
+	arm_the_read_phase(reader, REQUEST_HEADER_DEADLINE);
 	defer disarm_the_read_phase(reader);
 	sz section_start_index = reader.consumed_byte_count;
 	sz scan_start_index = section_start_index;
@@ -286,32 +309,33 @@ fn long read_the_header_section(RequestReader* reader) @private
 			if (request_line_end_index - section_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 			{
 				reader.last_refusal_kind = RequestRefusalKind.REQUEST_LINE_TOO_LONG;
-				return -3;
+				return REQUEST_LINE_TOO_LONG~;
 			}
 			if (section_end_index - section_start_index > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
 			{
 				reader.last_refusal_kind = RequestRefusalKind.HEADER_SECTION_TOO_LARGE;
-				return -4;
+				return HEADER_SECTION_TOO_LARGE~;
 			}
-			return (long)section_end_index;
+			return section_end_index;
 		}
-		if (stored_bytes.len - section_start_index > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT)
+		if (stored_bytes.len - section_start_index > REQUEST_MAXIMUM_HEADER_SECTION_BYTE_COUNT + 3)
 		{
 			reader.last_refusal_kind = RequestRefusalKind.HEADER_SECTION_TOO_LARGE;
-			return -4;
+			return HEADER_SECTION_TOO_LARGE~;
 		}
 		if (stored_bytes.len > scan_start_index + 3)
 		{
 			scan_start_index = stored_bytes.len - 3;
 		}
-		int receive_result = receive_once_into_the_buffer(reader);
-		if (receive_result == -2)
+		switch (receive_once_into_the_buffer(reader))
 		{
-			return -2;
-		}
-		if (receive_result != 1)
-		{
-			return -1;
+			case ReceiveOutcome.RECEIVED:
+				continue;
+			case ReceiveOutcome.TIMED_OUT:
+				return HEADER_PHASE_TIMED_OUT~;
+			case ReceiveOutcome.EOF:
+			case ReceiveOutcome.FAILED:
+				return HEADER_READ_FAILED~;
 		}
 	}
 }
@@ -377,16 +401,23 @@ fn bool parse_the_request_line(Request* request, String request_line) @private
 	{
 		return false;
 	}
-	if (version != "HTTP/1.0" && version != "HTTP/1.1")
+	if (version == "HTTP/1.0")
+	{
+		request.http_version = HttpVersion.HTTP_1_0;
+	}
+	else if (version == "HTTP/1.1")
+	{
+		request.http_version = HttpVersion.HTTP_1_1;
+	}
+	else
 	{
 		return false;
 	}
 	request.method = method;
-	request.http_version = version;
 	return parse_the_request_target(request, target);
 }
 
-fn int split_the_path_into_segments(String path, String[] segments) @private
+fn int? split_the_path_into_segments(String path, String[] segments) @private
 {
 	String trimmed_path = path.trim_left("/");
 	if (trimmed_path.len == 0)
@@ -394,9 +425,9 @@ fn int split_the_path_into_segments(String path, String[] segments) @private
 		return 0;
 	}
 	String[]? split_segments = trimmed_path.split_to_buffer("/", segments);
-	if (catch split_segments)
+	if (catch err = split_segments)
 	{
-		return -1;
+		return err~;
 	}
 	return (int)split_segments.len;
 }
@@ -417,8 +448,8 @@ fn bool parse_the_request_target(Request* request, String target)
 		request.target_path = target;
 		request.query_string = "";
 	}
-	int path_part_count = split_the_path_into_segments(request.target_path, request.path_parts[0..]);
-	if (path_part_count < 0)
+	int? path_part_count = split_the_path_into_segments(request.target_path, request.path_parts[0..]);
+	if (catch path_part_count)
 	{
 		return false;
 	}
@@ -470,7 +501,7 @@ fn bool check_if_the_singleton_headers_are_valid(Request* request) @private
 	{
 		return false;
 	}
-	return host_count == 1 || request.http_version == "HTTP/1.0";
+	return host_count == 1 || request.http_version == HttpVersion.HTTP_1_0;
 }
 
 fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block, String head, sz line_start_index) @private
@@ -521,8 +552,8 @@ fn bool parse_the_header_lines(Request* request, HeaderPair[] header_pair_block,
 
 fn bool check_if_the_list_carries_the_token(String commas, String token) @private
 {
-	String[] list_members = commas.tsplit(",");
-	foreach (list_member : list_members)
+	Splitter list_members = commas.tokenize_all(",");
+	while (try String list_member = list_members.next())
 	{
 		String trimmed_token = list_member.trim_charset(REQUEST_OWS_SET);
 		if (trimmed_token.compare_to_ignore_case(token) == 0)
@@ -535,16 +566,35 @@ fn bool check_if_the_list_carries_the_token(String commas, String token) @privat
 
 fn void decide_keep_alive(Request* request) @private
 {
-	request.keep_alive = request.http_version[7] == '1';
-	String connection = get_the_header(request, "connection");
-	if (check_if_the_list_carries_the_token(connection, "close"))
+	bool keep_alive = request.http_version == HttpVersion.HTTP_1_1;
+	bool saw_close = false;
+	bool saw_keep_alive = false;
+	foreach (&header_pair : request.header_pairs)
+	{
+		if (header_pair.name.compare_to_ignore_case("connection") != 0)
+		{
+			continue;
+		}
+		if (check_if_the_list_carries_the_token(header_pair.header_value, "close"))
+		{
+			saw_close = true;
+		}
+		if (check_if_the_list_carries_the_token(header_pair.header_value, "keep-alive"))
+		{
+			saw_keep_alive = true;
+		}
+	}
+	if (saw_close)
 	{
 		request.keep_alive = false;
+		return;
 	}
-	if (check_if_the_list_carries_the_token(connection, "keep-alive"))
+	if (saw_keep_alive)
 	{
 		request.keep_alive = true;
+		return;
 	}
+	request.keep_alive = keep_alive;
 }
 
 fn bool parse_the_head_of_the_request(RequestReader* reader, Request* request, sz section_end_index) @private
@@ -555,13 +605,13 @@ fn bool parse_the_head_of_the_request(RequestReader* reader, Request* request, s
 	{
 		return false;
 	}
-	String head = section_bytes.tcopy();
+	String head = section_bytes.copy(request.arena);
 	sz request_line_end_index = head.index_of_char('\r') ?? head.len;
 	if (!parse_the_request_line(request, head[:request_line_end_index]))
 	{
 		return false;
 	}
-	HeaderPair[] header_pair_block = mem::talloc_array(HeaderPair, REQUEST_MAXIMUM_HEADER_COUNT);
+	HeaderPair[] header_pair_block = alloc::alloc_array(request.arena, HeaderPair, REQUEST_MAXIMUM_HEADER_COUNT);
 	request.header_pairs = header_pair_block[:0];
 	if (!parse_the_header_lines(request, header_pair_block, head, request_line_end_index + 1))
 	{
@@ -625,7 +675,7 @@ fn String get_the_protocol(Request* request)
 	{
 		return "";
 	}
-	return request.http_version;
+	return request.http_version.text;
 }
 
 fn String get_the_body(Request* request)
@@ -683,49 +733,53 @@ fn bool has_json_content_type(Request* request)
 	return media_type.len >= plain_json.len && media_type[:plain_json.len].compare_to_ignore_case(plain_json) == 0;
 }
 
-fn long parse_the_content_length(String content_length_value) @private
+fn long? parse_the_content_length(String content_length_value) @private
 {
 	if (content_length_value.len == 0)
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	if (!array::@all(content_length_value, fn bool (char content_length_byte, sz index) => content_length_byte.is_digit()))
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
-	return content_length_value.to_long() ?? -1;
+	if (try parsed = content_length_value.to_long())
+	{
+		return parsed;
+	}
+	return REQUEST_ABSENT~;
 }
 
-fn long parse_the_chunk_size(String chunk_size_line) @private
+fn long? parse_the_chunk_size(String chunk_size_line) @private
 {
 	sz digit_index = chunk_size_line.index_of_char(';') ?? chunk_size_line.len;
 	if (digit_index == 0)
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	String hex_span = chunk_size_line[:digit_index];
 	if (!array::@all(hex_span, fn bool (char chunk_digit_byte, sz index) => chunk_digit_byte.is_xdigit()))
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	long? maybe_size = hex_span.to_long(16);
 	if (catch maybe_size)
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	long parsed_size = maybe_size;
 	if ((parsed_size >> 4) > THE_CHUNK_SIZE_SANITY_BOUND)
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	if (array::@any(chunk_size_line[digit_index..], fn bool (char extension_byte, sz index) => extension_byte != '\t' && extension_byte.is_cntrl()))
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	return parsed_size;
 }
 
-fn long read_the_line_end(RequestReader* reader, sz start_index, sz line_start_index) @private
+fn sz? read_the_line_end(RequestReader* reader, sz start_index, sz line_start_index) @private
 {
 	sz scan_index = start_index;
 	while (true)
@@ -735,57 +789,72 @@ fn long read_the_line_end(RequestReader* reader, sz start_index, sz line_start_i
 		{
 			if (line_end_index - line_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 			{
-				return -1;
+				return REQUEST_ABSENT~;
 			}
-			return (long)line_end_index;
+			return line_end_index;
 		}
 		if (stored_bytes.len - line_start_index > REQUEST_MAXIMUM_LINE_BYTE_COUNT)
 		{
-			return -1;
+			return REQUEST_ABSENT~;
 		}
-		if (receive_once_into_the_buffer(reader) != 1)
+		if (receive_once_into_the_buffer(reader) != ReceiveOutcome.RECEIVED)
 		{
-			return -1;
+			return REQUEST_ABSENT~;
 		}
 	}
 }
 
-fn long read_the_complete_line_end(RequestReader* reader, sz start_index) @private
+fn sz? read_the_complete_line_end(RequestReader* reader, sz start_index) @private
 {
-	long line_end_index = read_the_line_end(reader, start_index, start_index);
-	if (line_end_index < 0)
+	sz? maybe_line_end_index = read_the_line_end(reader, start_index, start_index);
+	if (catch maybe_line_end_index)
 	{
-		return line_end_index;
+		return REQUEST_ABSENT~;
 	}
-	if (!refill_until_the_buffer_holds(reader, (sz)line_end_index + 2))
+	sz line_end_index = maybe_line_end_index;
+	if (!refill_until_the_buffer_holds(reader, line_end_index + 2))
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
 	return line_end_index;
 }
 
-fn long take_the_line(RequestReader* reader, sz start_index, String* out_line) @private
+struct ReadLine @private
 {
-	long line_end_index = read_the_complete_line_end(reader, start_index);
-	if (line_end_index < 0)
+	String line;
+	sz next_index;
+}
+
+fn ReadLine? take_the_line(RequestReader* reader, sz start_index) @private
+{
+	sz? maybe_line_end_index = read_the_complete_line_end(reader, start_index);
+	if (catch maybe_line_end_index)
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
+	sz line_end_index = maybe_line_end_index;
 	String stored_bytes = (String)reader.pending_buffer.array_view();
-	if (stored_bytes[(sz)line_end_index + 1] != '\n')
+	if (stored_bytes[line_end_index + 1] != '\n')
 	{
-		return -1;
+		return REQUEST_ABSENT~;
 	}
-	*out_line = stored_bytes[start_index:(sz)line_end_index - start_index].tcopy();
-	return line_end_index + 2;
+	return {
+		.line = stored_bytes[start_index:line_end_index - start_index].tcopy(),
+		.next_index = line_end_index + 2,
+	};
 }
 
 fn void arm_the_body_phase(RequestReader* reader, sz announced_body_byte_count) @private
 {
-	sz throughput_budget_milliseconds = (announced_body_byte_count / REQUEST_BODY_MINIMUM_THROUGHPUT_BYTES_PER_SECOND)
-		* 1000;
-	long budget_milliseconds = math::clamp((long)throughput_budget_milliseconds, REQUEST_HEADER_DEADLINE_MILLISECONDS, REQUEST_BODY_DEADLINE_CEILING_MILLISECONDS);
-	arm_the_read_phase(reader, budget_milliseconds);
+	sz throughput_seconds = announced_body_byte_count / REQUEST_BODY_MINIMUM_THROUGHPUT_BYTES_PER_SECOND;
+	sz ceiling_seconds = (sz)(REQUEST_BODY_DEADLINE_CEILING / time::SEC);
+	Duration throughput_budget = time::sec((long)min(throughput_seconds, ceiling_seconds));
+	Duration budget = math::clamp(
+		throughput_budget,
+		REQUEST_HEADER_DEADLINE,
+		REQUEST_BODY_DEADLINE_CEILING
+	);
+	arm_the_read_phase(reader, budget);
 }
 
 fn void write_the_continue_expectation(RequestReader* reader, Request* request) @private
@@ -799,19 +868,18 @@ fn void write_the_continue_expectation(RequestReader* reader, Request* request) 
 	{
 		return;
 	}
-	if (request.http_version != "HTTP/1.1")
+	if (request.http_version != HttpVersion.HTTP_1_1)
 	{
 		return;
 	}
-	sz ignore_written_byte_count = (sz)reader.continue_write_fn(reader.source_context, REQUEST_CONTINUE_RESPONSE_TEXT);
-	(void)ignore_written_byte_count;
+	(void)reader.continue_write_fn(reader.source_context, REQUEST_CONTINUE_RESPONSE_TEXT);
 }
 
 fn BodyReadOutcome refuse_the_body_read_failure(RequestReader* reader) @private
 {
-	long remaining_milliseconds = get_the_remaining_phase_milliseconds(reader);
+	Duration remaining = get_the_remaining_phase_duration(reader);
 	disarm_the_read_phase(reader);
-	if (remaining_milliseconds > 0)
+	if (remaining > time::DURATION_ZERO)
 	{
 		return BodyReadOutcome.MALFORMED;
 	}
@@ -826,8 +894,8 @@ fn BodyReadOutcome read_the_body_with_the_content_length(
 	String content_length_header
 ) @private
 {
-	long content_length = parse_the_content_length(content_length_header);
-	if (content_length < 0)
+	long? content_length = parse_the_content_length(content_length_header);
+	if (catch content_length)
 	{
 		return BodyReadOutcome.MALFORMED;
 	}
@@ -861,20 +929,25 @@ fn BodyReadOutcome read_the_chunked_body(
 	List{char} reassembled_body_buffer;
 	reassembled_body_buffer.tinit();
 	defer reassembled_body_buffer.free();
+	if (maximum_body_byte_count < 0)
+	{
+		disarm_the_read_phase(reader);
+		return BodyReadOutcome.TOO_LARGE;
+	}
 	sz next_chunk_index     = body_start_index;
 	sz total_body_byte_count = 0;
 	arm_the_body_phase(reader, maximum_body_byte_count);
 	while (true)
 	{
-		String chunk_size_line;
-		long next_index = take_the_line(reader, next_chunk_index, &chunk_size_line);
-		if (next_index < 0)
+		ReadLine? chunk_line = take_the_line(reader, next_chunk_index);
+		if (catch chunk_line)
 		{
 			return refuse_the_body_read_failure(reader);
 		}
-		next_chunk_index = (sz)next_index;
-		long chunk_size = parse_the_chunk_size(chunk_size_line);
-		if (chunk_size < 0)
+		String chunk_size_line = chunk_line.line;
+		next_chunk_index = chunk_line.next_index;
+		long? chunk_size = parse_the_chunk_size(chunk_size_line);
+		if (catch chunk_size)
 		{
 			disarm_the_read_phase(reader);
 			return BodyReadOutcome.MALFORMED;
@@ -883,8 +956,13 @@ fn BodyReadOutcome read_the_chunked_body(
 		{
 			break;
 		}
+		if ((sz)chunk_size > maximum_body_byte_count - total_body_byte_count)
+		{
+			disarm_the_read_phase(reader);
+			return BodyReadOutcome.TOO_LARGE;
+		}
 		total_body_byte_count = total_body_byte_count + (sz)chunk_size;
-		if (total_body_byte_count > maximum_body_byte_count)
+		if (next_chunk_index > sz::max - 2 || (sz)chunk_size > sz::max - next_chunk_index - 2)
 		{
 			disarm_the_read_phase(reader);
 			return BodyReadOutcome.TOO_LARGE;
@@ -898,6 +976,7 @@ fn BodyReadOutcome read_the_chunked_body(
 		if (stored_bytes[next_chunk_index + (sz)chunk_size] != '\r'
 			|| stored_bytes[next_chunk_index + (sz)chunk_size + 1] != '\n')
 		{
+			disarm_the_read_phase(reader);
 			return BodyReadOutcome.MALFORMED;
 		}
 		next_chunk_index = next_chunk_index + (sz)chunk_size + 2;
@@ -906,13 +985,13 @@ fn BodyReadOutcome read_the_chunked_body(
 	sz trailer_byte_total_count = 0;
 	while (true)
 	{
-		String trailer_line;
-		long next_index = take_the_line(reader, next_chunk_index, &trailer_line);
-		if (next_index < 0)
+		ReadLine? read_line = take_the_line(reader, next_chunk_index);
+		if (catch read_line)
 		{
 			return refuse_the_body_read_failure(reader);
 		}
-		next_chunk_index = (sz)next_index;
+		String trailer_line = read_line.line;
+		next_chunk_index = read_line.next_index;
 		if (trailer_line.len == 0)
 		{
 			break;
@@ -952,7 +1031,7 @@ fn BodyReadOutcome read_the_message_body(
 	bool has_content_length = count_the_header(request, REQUEST_HEADER_NAME_CONTENT_LENGTH) > 0;
 	if (has_transfer_encoding)
 	{
-		if (has_content_length || request.http_version != "HTTP/1.1")
+		if (has_content_length || request.http_version != HttpVersion.HTTP_1_1)
 		{
 			return BodyReadOutcome.MALFORMED;
 		}
@@ -972,61 +1051,54 @@ fn BodyReadOutcome read_the_message_body(
 	return BodyReadOutcome.OK;
 }
 
-fn Request* read_the_request(RequestReader* reader, sz maximum_body_byte_count)
+fn Request*? read_the_request(RequestReader* reader, sz maximum_body_byte_count)
 {
 	if (reader == null || reader.source_read_fn == null)
 	{
-		return null;
+		return REQUEST_ABSENT~;
 	}
 	reader.last_refusal_kind = RequestRefusalKind.NONE;
 	disarm_the_read_phase(reader);
 	drop_the_consumed_bytes(reader);
-	if (wait_for_the_request_line_start(reader) != 1)
+	if (wait_for_the_request_line_start(reader) != RequestStartOutcome.READY)
 	{
-		return null;
+		return REQUEST_ABSENT~;
 	}
 	Request* request = mem::tnew(Request);
 	request.query = { .request = request };
 	request.arena = tmem;
-	long section_end_index = read_the_header_section(reader);
-	if (section_end_index == -3 || section_end_index == -4)
+	sz? section_end_index = read_the_header_section(reader);
+	if (catch header_fault = section_end_index)
 	{
-		return null;
+		if (header_fault == HEADER_PHASE_TIMED_OUT)
+		{
+			reader.last_refusal_kind = RequestRefusalKind.HEADER_PHASE_TIMED_OUT;
+		}
+		return REQUEST_ABSENT~;
 	}
-	if (section_end_index == -2)
+	if (!parse_the_head_of_the_request(reader, request, section_end_index))
 	{
-		reader.last_refusal_kind = RequestRefusalKind.HEADER_PHASE_TIMED_OUT;
-		return null;
-	}
-	if (section_end_index < 0)
-	{
-		return null;
-	}
-	if (!parse_the_head_of_the_request(reader, request, (sz)section_end_index))
-	{
-		return null;
+		return REQUEST_ABSENT~;
 	}
 	sz body_limit = maximum_body_byte_count;
 	if (reader.body_limit_fn != null)
 	{
-		body_limit = min(body_limit, reader.body_limit_fn(request));
+		body_limit = math::clamp(reader.body_limit_fn(request), (sz)0, maximum_body_byte_count);
 	}
-	BodyReadOutcome outcome = read_the_message_body(reader, request, body_limit, (sz)section_end_index + 4);
-	if (outcome == BodyReadOutcome.TOO_LARGE)
+	BodyReadOutcome outcome = read_the_message_body(reader, request, body_limit, section_end_index + 4);
+	switch (outcome)
 	{
-		reader.last_refusal_kind = RequestRefusalKind.BODY_TOO_LARGE;
-		return null;
+		case BodyReadOutcome.OK:
+			return request;
+		case BodyReadOutcome.TOO_LARGE:
+			reader.last_refusal_kind = RequestRefusalKind.BODY_TOO_LARGE;
+			return REQUEST_ABSENT~;
+		case BodyReadOutcome.TIMED_OUT:
+			reader.last_refusal_kind = RequestRefusalKind.BODY_PHASE_TIMED_OUT;
+			return REQUEST_ABSENT~;
+		case BodyReadOutcome.MALFORMED:
+			return REQUEST_ABSENT~;
 	}
-	if (outcome == BodyReadOutcome.TIMED_OUT)
-	{
-		reader.last_refusal_kind = RequestRefusalKind.BODY_PHASE_TIMED_OUT;
-		return null;
-	}
-	if (outcome != BodyReadOutcome.OK)
-	{
-		return null;
-	}
-	return request;
 }
 
 
@@ -1053,19 +1125,18 @@ fn long? read_the_whole_number_from_the_text_span(String text) @private
 }
 
 
-fn String decode_the_form_text_span(String span) @private
+fn String decode_the_form_text_span(Allocator arena, String span) @private
 {
 	if (span.len == 0)
 	{
 		return "";
 	}
-	if (try decoded = url::tdecode(span, url::UrlEncodingMode.QUERY))
+	if (try decoded = url::decode(arena, span, url::UrlEncodingMode.QUERY))
 	{
 		return decoded;
 	}
 	return "";
 }
-
 
 fn void fill_the_decoded_query_pair_list_once(Request* request) @private
 {
@@ -1079,61 +1150,58 @@ fn void fill_the_decoded_query_pair_list_once(Request* request) @private
 		request.decoded_query_pairs_are_ready = true;
 		return;
 	}
-	DecodedQueryPair* pair_block = (DecodedQueryPair*)mem::talloc_array(DecodedQueryPair, raw_query.count("&") + 1);
-	sz written_pair_count = 0;
+	Allocator arena = tmem;
+	if (request.arena != null)
+	{
+		arena = request.arena;
+	}
+	List{DecodedQueryPair} pairs;
+	pairs.init(arena, raw_query.count("&") + 1);
 	Splitter pair_splitter = raw_query.tokenize_all("&", true);
 	while (try String raw_pair = pair_splitter.next())
 	{
-		bool carries_value = false;
-		sz name_end_index  = raw_pair.len;
+		String decoded_name;
+		String decoded_value = "";
 		if (try equals_index = raw_pair.index_of_char('='))
 		{
-			carries_value = true;
-			name_end_index = equals_index;
+			decoded_name = decode_the_form_text_span(arena, raw_pair[:equals_index]);
+			decoded_value = decode_the_form_text_span(arena, raw_pair[equals_index + 1..]);
 		}
-		String decoded_name  = decode_the_form_text_span(raw_pair[:name_end_index]);
-		String decoded_value = "";
-		if (carries_value)
+		else
 		{
-			decoded_value = decode_the_form_text_span(raw_pair[name_end_index + 1..]);
+			decoded_name = decode_the_form_text_span(arena, raw_pair);
 		}
-		pair_block[written_pair_count] = { .name = decoded_name, .parameter_value = decoded_value };
-		written_pair_count = written_pair_count + 1;
+		pairs.push({ .name = decoded_name, .parameter_value = decoded_value });
 	}
-	request.decoded_query_pairs = pair_block[:written_pair_count];
+	request.decoded_query_pairs = pairs.array_view();
 	request.decoded_query_pairs_are_ready = true;
 }
 
-fn String get_the_query_value(Request* request, String name, bool* out_found)
+fn String? get_the_query_value(Request* request, String name)
 {
-	*out_found = false;
 	if (request == null)
 	{
-		return "";
+		return REQUEST_ABSENT~;
 	}
 	fill_the_decoded_query_pair_list_once(request);
 	foreach (decoded_pair : request.decoded_query_pairs)
 	{
 		if (decoded_pair.name == name)
 		{
-			*out_found = true;
 			return decoded_pair.parameter_value;
 		}
 	}
-	return "";
+	return REQUEST_ABSENT~;
 }
 
 fn String QueryCollection.get(&self, String name) @operator([])
 {
-	bool was_found = false;
-	return get_the_query_value(self.request, name, &was_found);
+	return get_the_query_value(self.request, name) ?? "";
 }
 
 fn bool QueryCollection.contains(&self, String name)
 {
-	bool was_found = false;
-	(void)get_the_query_value(self.request, name, &was_found);
-	return was_found;
+	return @ok(get_the_query_value(self.request, name));
 }
 
 macro Value? convert_the_request_text(String raw) <Value> @private
@@ -1142,9 +1210,14 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 		return raw;
 	$else
 		$if Value == bool:
-			String folded = raw.to_lower_tcopy();
-			if (folded == "true" || folded == "1") return true;
-			if (folded == "false" || folded == "0") return false;
+			if (raw.compare_to_ignore_case("true") == 0 || raw == "1")
+			{
+				return true;
+			}
+			if (raw.compare_to_ignore_case("false") == 0 || raw == "0")
+			{
+				return false;
+			}
 			return REQUEST_ABSENT~;
 		$else
 			$if Value == float:
@@ -1164,17 +1237,7 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 					$if Value::kind == TypeKind.SIGNED_INT ||| Value::kind == TypeKind.UNSIGNED_INT:
 						return string::to_integer{Value}(raw);
 					$else
-						$if Value::kind == TypeKind.POINTER:
-							var $Inner = Value::inner;
-						if (try parsed_inner = convert_the_request_text{$Inner}(raw))
-						{
-							$Inner* slot = @tclone(parsed_inner);
-							return slot;
-						}
-							return REQUEST_ABSENT~;
-						$else
-							$error "unsupported query type";
-						$endif
+						$error "unsupported query type";
 					$endif
 				$endif
 			$endif
@@ -1184,13 +1247,11 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 
 macro Value? query(Request* request, String name) <Value>
 {
-	bool was_found = false;
-	String raw    = get_the_query_value(request, name, &was_found);
-	if (!was_found)
+	if (try raw = get_the_query_value(request, name))
 	{
-		return REQUEST_ABSENT~;
+		return convert_the_request_text{Value}(raw);
 	}
-	return convert_the_request_text{Value}(raw);
+	return REQUEST_ABSENT~;
 }
 
 macro Value path(Request* request, String name) <Value>

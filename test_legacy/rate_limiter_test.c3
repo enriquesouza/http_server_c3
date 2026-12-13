@@ -1,41 +1,25 @@
 module http_server;
 
-// rate_limiter_test.c3 — the hardening suite for the ONE rate-limit home.
-// Port of api_c/tests/test_rate_limiter.c (345 lines; the munit harness
-// traded for the C3 @test runners, every case kept), plus focused address
-// parser cases the C twin leaned on libc's inet_pton for — this port keeps
-// its own parser (the stdlib door refuses the embedded-dotted IPv6 spellings
-// the mapped fold exists for), so the grammar now carries its own pins.
+// rate_limiter_test.c3 — the hardening suite for the rate limiter.
 //
-// Covers the four behaviors the 2026-09-22 hardening wave changed, each one
-// pinned against the way it failed before:
+// Covers the four behaviors:
 //
-//   M3a — a full bucket table must refuse only the caller with NO bucket. The
-//         pre-fix code refused EVERY caller once the count reached the
-//         ceiling, so one client cycling forged addresses switched the
-//         limiter off for the whole internet (the auditor's global-429
-//         repro). The test fills a table past the ceiling and proves a
-//         tracked caller is still served while a brand-new one is refused.
+//   M3a — a full bucket table must refuse only the caller with NO bucket.
 //   M3b — the stale sweep keeps its semantics: buckets two windows old
 //         leave, live buckets stay, and the count never shrinks below what
 //         is live.
 //   M2  — the edge headers are honored only from a peer on the
-//         ALUGUE_TRUSTED_PROXIES allow-list, and the allow-list parser takes
-//         addresses and CIDR blocks.
-//   M4  — a login failure that cannot be STORED (the test seam standing in
-//         for the allocator refusal the C3 reshape made unreachable) fails
-//         CLOSED for one window instead of being dropped.
+//         HTTP_SERVER_TRUSTED_PROXIES allow-list, and the allow-list parser
+//         takes addresses and CIDR blocks.
+//   M4  — a login failure that cannot be STORED fails CLOSED for one window
+//         instead of being dropped.
 //
-// The tables are driven through the real public door
-// (checkIfTheClientIsAllowedByTheRateLimit on a hand-built Request). The
-// response rides the SEAM (see rate_limiter.c3): this suite plugs a recording
-// refusal door and a scratch HttpResponse — no response.c3 door is touched —
-// and asserts on the seam's Retry-After capture.
+// The tables are driven through checkIfTheClientIsAllowedByTheRateLimit.
 //
 // Address discipline: the limiter refuses the documentation ranges
 // (192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24) as edge-header values,
-// exactly like the Rust `is_public_unicast`, so the suite meters real public
-// addresses (8.8.8.x, 1.1.1.x, 9.9.9.x) and forges the fill inside 21.0.0.0/8.
+// so the suite meters public addresses (8.8.8.x, 1.1.1.x, 9.9.9.x) and
+// forges the fill inside 21.0.0.0/8.
 
 import std::core::string;
 import std::os::env;
@@ -56,25 +40,22 @@ const String PUBLIC_EDGE_OTHER_TWO_TEXT = "1.1.1.2";
 
 // --- the recording seam ------------------------------------------------------
 
-// The Retry-After seconds the last refusal seam call carried; the suite
-// reads this where the C twin read the response status.
+// The Retry-After seconds carried by the last refusal callback.
 long theRecordedRetryAfterSecondsForTheTest = 0;
 
-fn void recordTheTooManyRequestsRefusal(HttpResponse* response, String frozenMessageText, long retryAfterSeconds)
+fn void recordTheTooManyRequestsRefusal(HttpResponse* response, String refusalMessageText, long retryAfterSeconds)
 {
     theRecordedRetryAfterSecondsForTheTest = retryAfterSeconds;
 }
 
 // --- one hand-built request and the admission helper -------------------------
 
-// One admission through the real door: the scratch response is a zeroed
-// struct this suite never touches (every response write rides the seam).
-// Answers 429 when the limiter refused and 200 when it admitted — the
-// admitted answer is the test's own convention, exactly like the C twin's.
+// One admission through checkIfTheClientIsAllowedByTheRateLimit using a
+// zeroed scratch response and a recording refusal callback.
 fn int admitOneCaller(RateLimiter* rateLimiter, String peerAddressText, String edgeAddressText)
 {
     HttpResponse scratchResponse = {};
-    Request request = { .methodText = "GET", .targetPath = "/br/api/features", .httpVersionText = "HTTP/1.1" };
+    Request request = { .methodText = "GET", .targetPath = "/v1/features", .httpVersionText = "HTTP/1.1" };
     if (edgeAddressText.len > 0)
     {
         HeaderPair[1] headerPairList = { { .nameText = "cf-connecting-ip", .headerValueText = edgeAddressText } };
@@ -85,12 +66,11 @@ fn int admitOneCaller(RateLimiter* rateLimiter, String peerAddressText, String e
     return wasAdmitted ? 200 : 429;
 }
 
-// Same admission, but the edge identity rides x-forwarded-for (the C twin
-// drove cf-connecting-ip only; the rightmost-public walk needs its own lane).
+// Same admission, reading the caller identity from x-forwarded-for.
 fn int admitOneCallerThroughTheForwardedList(RateLimiter* rateLimiter, String peerAddressText, String forwardedText)
 {
     HttpResponse scratchResponse = {};
-    Request request = { .methodText = "GET", .targetPath = "/br/api/features", .httpVersionText = "HTTP/1.1" };
+    Request request = { .methodText = "GET", .targetPath = "/v1/features", .httpVersionText = "HTTP/1.1" };
     HeaderPair[1] headerPairList = { { .nameText = "x-forwarded-for", .headerValueText = forwardedText } };
     request.headerPairs = headerPairList[:1];
     bool wasAdmitted = checkIfTheClientIsAllowedByTheRateLimit(rateLimiter, &request, peerAddressText, &scratchResponse, &recordTheTooManyRequestsRefusal);
@@ -178,7 +158,7 @@ fn void theSweepKeepsLiveBucketsAndTheirBudget() @test
 // two forged spellings share ONE budget and the third request is refused.
 fn void theEdgeHeaderCountsOnlyFromAListedPeer() @test
 {
-    env::set_var("ALUGUE_TRUSTED_PROXIES", "203.0.113.7");
+    env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "203.0.113.7");
     readTheTrustedProxyListFromTheEnvironment(true);
     // The peer is NOT the listed proxy: the header must be ignored.
     assert(!checkIfThePeerMayNameTheCaller("127.0.0.1"), "the unlisted peer may not name a caller");
@@ -193,15 +173,15 @@ fn void theEdgeHeaderCountsOnlyFromAListedPeer() @test
     assert(admitOneCaller(rateLimiter, "127.0.0.1", PUBLIC_EDGE_THREE_TEXT) == 429, "the peer bucket is exhausted");
 
     disposeTheRateLimiter(rateLimiter);
-    env::clear_var("ALUGUE_TRUSTED_PROXIES");
+    env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
     readTheTrustedProxyListFromTheEnvironment(false);
 }
 
-// An empty allow-list keeps the documented ALUGUE_TRUST_PROXY posture: the
+// An empty allow-list keeps the trust_proxy posture: the
 // peer may name the caller, and the headers are honored (the boot warns).
 fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 {
-    env::clear_var("ALUGUE_TRUSTED_PROXIES");
+    env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
     readTheTrustedProxyListFromTheEnvironment(true);
     assert(checkIfThePeerMayNameTheCaller("127.0.0.1"), "the empty allow-list keeps the trust posture");
 
@@ -219,14 +199,14 @@ fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 // inside 203.0.113.0/24 is honored, one just outside is not.
 fn void theAllowListMatchesACidrBlock() @test
 {
-    env::set_var("ALUGUE_TRUSTED_PROXIES", "203.0.113.0/24");
+    env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "203.0.113.0/24");
     readTheTrustedProxyListFromTheEnvironment(true);
     assert(checkIfThePeerMayNameTheCaller("203.0.113.7"), "inside the block");
     assert(checkIfThePeerMayNameTheCaller("203.0.113.255"), "the block's last address");
     assert(!checkIfThePeerMayNameTheCaller("203.0.114.1"), "outside the block");
 
     // Several entries, spaces and an IPv6 block mixed in.
-    env::set_var("ALUGUE_TRUSTED_PROXIES", " 198.51.100.1 , 2001:db8::/32 ");
+    env::set_var("HTTP_SERVER_TRUSTED_PROXIES", " 198.51.100.1 , 2001:db8::/32 ");
     readTheTrustedProxyListFromTheEnvironment(true);
     assert(checkIfThePeerMayNameTheCaller("198.51.100.1"), "the first entry");
     assert(!checkIfThePeerMayNameTheCaller("198.51.100.2"), "the neighbor refuses");
@@ -234,17 +214,17 @@ fn void theAllowListMatchesACidrBlock() @test
     assert(!checkIfThePeerMayNameTheCaller("2001:db9::9"), "outside the IPv6 block");
 
     // A garbage entry is refused without taking the good ones down.
-    env::set_var("ALUGUE_TRUSTED_PROXIES", "not-an-address,198.51.100.1");
+    env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "not-an-address,198.51.100.1");
     readTheTrustedProxyListFromTheEnvironment(true);
     assert(checkIfThePeerMayNameTheCaller("198.51.100.1"), "the good entry survived the garbage");
     assert(!checkIfThePeerMayNameTheCaller("127.0.0.1"), "loopback never sits on the list");
 
-    env::clear_var("ALUGUE_TRUSTED_PROXIES");
+    env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
     readTheTrustedProxyListFromTheEnvironment(false);
 }
 
-// With ALUGUE_TRUST_PROXY off the allow-list is irrelevant: the peer meters
-// (the pre-existing rule) no matter what the headers say.
+// With trust_proxy off the allow-list is irrelevant: the peer meters
+// no matter what the headers say.
 fn void theEdgeHeaderIsIgnoredWhenTrustIsOff() @test
 {
     RateLimiter* rateLimiter = createTheRateLimiter(1, false);
@@ -263,7 +243,7 @@ fn void theRightmostPublicForwardedEntryNamesTheCaller() @test
 {
     RateLimiter* rateLimiter = createTheRateLimiter(2, true);
     assert(rateLimiter != null, "the limiter builds");
-    // The peer is 127.0.0.1 with no allow-list: the ALUGUE_TRUST_PROXY
+    // The peer is 127.0.0.1 with no allow-list: the trust_proxy
     // posture, so the header counts. Two permits: two admits land, the
     // third refuses.
     assert(admitOneCallerThroughTheForwardedList(rateLimiter, "127.0.0.1", "21.0.0.5, 8.8.8.9") == 200, "the rightmost public entry is the bucket");
@@ -350,9 +330,8 @@ fn void theEmailKeyFoldsCaseAndPadding() @test
 
 // --- the address grammar the port keeps ---------------------------------------
 
-// The stdlib door refuses the embedded-dotted IPv6 spellings and the
-// leading-zero IPv4 aliases, so this port keeps its own parser; these are the
-// grammar pins (the C twin leaned on inet_pton, which libc carried).
+// The strict address parser checks leading-zero IPv4 aliases and
+// embedded-dotted IPv6 spellings.
 fn void parsesTheAddressTexts() @test
 {
     AddressKey addressKey = {};
@@ -397,9 +376,8 @@ fn void parsesTheAddressTexts() @test
     parseTheAddressText("2001:db8::1", &bucketKey);
     String bucketKeyText = buildTheBucketKeyText(&bucketKey);
     assert(bucketKeyText.starts_with("16:"), "the IPv6 key text carries the length prefix");
-    // A refused parse leaves the key untouched — the CALLER zeroes it (the
-    // unparseable peer meters under the empty key, findTheCallerAddress's
-    // arm), exactly like the C twin.
+    // A refused parse leaves the key untouched; the caller zeroes it so an
+    // unparseable peer meters under the empty key.
     assert(!parseTheAddressText("nowhere", &bucketKey), "the unparseable peer refuses");
     bucketKey.addressByteCount = 0;
     assert(buildTheBucketKeyText(&bucketKey) == "0", "the empty key text");
