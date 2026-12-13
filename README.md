@@ -82,24 +82,24 @@ struct ItemResponse
 fn void get_item(Request* request, HttpResponse* response, void* context)
 {
 	AppContext* app = (AppContext*)context;
-	long* id_ptr = path{long*}(request, "number");
+	long* id_ptr = http::path{long*}(request, "number");
 	if (id_ptr == null)
 	{
-		write_the_not_found_error_to_the_response(response, "item");
+		http::write_the_not_found_error_to_the_response(response, "item");
 		return;
 	}
 	ItemResponse body = { .id = *id_ptr, .message = app.greeting };
-	@write_the_ok_json(response, body);
+	http::@write_the_ok_json(response, body);
 }
 
 fn void main()
 {
-	Router* router = create_the_router();
-	defer dispose_the_router(router);
-	register_on_the_router(router, "GET", "/v1/items/{number}", &get_item, null);
+	Router* router = http::create_the_router();
+	defer http::dispose_the_router(router);
+	http::register_on_the_router(router, "GET", "/v1/items/{number}", &get_item, null);
 
-	StaticFiles* static_files = create_the_static_files("/static/", "./public") ?? null;
-	defer dispose_the_static_files(static_files);
+	StaticFiles* static_files = http::create_the_static_files("/static/", "./public") ?? null;
+	defer http::dispose_the_static_files(static_files);
 
 	AppContext app_context = { .greeting = "hello" };
 	String[1] allowed_origins = { "https://example.com" };
@@ -118,13 +118,13 @@ fn void main()
 		},
 	};
 
-	Server* server = start_the_server(&config, router);
+	Server* server = http::start_the_server(&config, router);
 	if (server == null)
 	{
 		return;
 	}
-	wait_for_the_termination_signal();
-	stop_the_server(server);
+	http::wait_for_the_termination_signal();
+	http::stop_the_server(server);
 }
 ```
 
@@ -134,9 +134,11 @@ fn void main()
 
 ### 1. JSON request binding, query parameters, and error responses
 
-`@read_the_json_body` automatically parses the body using `json_c3::from_json` and writes `400 Bad Request` + returns early if parsing fails; `query{T}` reads typed query parameters cleanly:
+`http::@read_the_json_body` automatically parses the body using `json_c3::from_json` and writes `400 Bad Request` + returns early if parsing fails; `http::query{T}` reads typed query parameters cleanly:
 
 ```c3
+import json_c3;
+
 struct CreateItemRequest
 {
 	String title;
@@ -154,11 +156,11 @@ fn void create_item(Request* request, HttpResponse* response, void* context)
 {
 	(void)context;
 	CreateItemRequest input;
-	@read_the_json_body(request, response, input);
+	http::@read_the_json_body(request, response, input);
 
 	if (input.title.len == 0 || input.price <= 0.0)
 	{
-		write_the_invalid_error_to_the_response(response, "title and positive price are required.");
+		http::write_the_invalid_error_to_the_response(response, "title and positive price are required.");
 		return;
 	}
 
@@ -167,20 +169,20 @@ fn void create_item(Request* request, HttpResponse* response, void* context)
 		.title = input.title,
 		.price = input.price,
 	};
-	write_the_status_line_to_the_response(response, 201);
-	write_json_to_the_response(response, 201, json_c3::to_json{CreatedItemResponse}(&created));
+	http::write_the_status_line_to_the_response(response, 201);
+	http::write_json_to_the_response(response, 201, json_c3::to_json{CreatedItemResponse}(&created));
 }
 
 fn void list_items(Request* request, HttpResponse* response, void* context)
 {
 	(void)context;
-	long limit = query{long}(request, "limit") ?? 20;
+	long limit = http::query{long}(request, "limit") ?? 20;
 	if (limit < 1 || limit > 100)
 	{
 		limit = 20;
 	}
-	_ = limit;
-	write_the_no_content_response(response);
+	(void)limit;
+	http::write_the_no_content_response(response);
 }
 ```
 
@@ -201,8 +203,8 @@ fn sz select_body_limit(Request* request)
 fn void configure_protected_routes(Router* router, ServerConfiguration* config)
 {
 	// Allow 30 requests per minute per caller IP (respecting trusted proxies if true)
-	RateLimiter* auth_limiter = create_the_rate_limiter(30, false);
-	register_on_the_router(router, "POST", "/v1/login", &handle_login, auth_limiter);
+	RateLimiter* auth_limiter = http::create_the_rate_limiter(30, false);
+	http::register_on_the_router(router, "POST", "/v1/login", &handle_login, auth_limiter);
 
 	config.default_body_byte_limit = 128 * 1024;
 	config.maximum_body_byte_limit = 8 * 1024 * 1024;
@@ -230,10 +232,10 @@ fn void get_cached_catalog(Request* request, HttpResponse* response, void* conte
 	CachedBody* body = moka::get_or_fill_the_cache(cache, "catalog:v1", &render_catalog_json, null);
 	if (body == null)
 	{
-		write_the_internal_error_to_the_response(response, "cache fill failed");
+		http::write_the_internal_error_to_the_response(response, "cache fill failed");
 		return;
 	}
-	respond_with_the_rendered_body(response, body.raw, body);
+	http::respond_with_the_rendered_body(response, body.raw, body);
 	response.release_the_cached_body = &moka::release_the_cache_body;
 }
 ```
