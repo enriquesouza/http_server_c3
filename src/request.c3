@@ -706,19 +706,19 @@ macro void @read_the_json_body(#request, #response, #body, #refusal_text = EXTRA
 	}
 }
 
-fn bool read_the_json_body(Request* request, HttpResponse* response, Value* out_body)<Value>
+fn bool read_the_json_body(Request* request, HttpResponse* response, Body* out_body)<Body>
 {
-	return read_the_json_body_with_the_refusal(request, response, EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT, out_body);
+	return read_the_json_body_with_the_refusal{Body}(request, response, EXTRACTOR_BODY_PARSE_FROZEN_MESSAGE_TEXT, out_body);
 }
 
 fn bool read_the_json_body_with_the_refusal(
 	Request* request,
 	HttpResponse* response,
 	String refusal_text,
-	Value* out_body
-)<Value>
+	Body* out_body
+)<Body>
 {
-	if (try parsed_body = json_c3::from_json{Value}(get_the_body(request)))
+	if (try parsed_body = json_c3::from_json{Body}(get_the_body(request)))
 	{
 		*out_body = parsed_body;
 		return true;
@@ -1205,12 +1205,12 @@ fn bool QueryCollection.contains(&self, String name)
 	return @ok(get_the_query_value(self.request, name));
 }
 
-macro Value? convert_the_request_text(String raw) <Value> @private
+macro TextValue? convert_the_request_text(String raw) <TextValue> @private
 {
-	$if Value == String:
+	$if TextValue == String:
 		return raw;
 	$else
-		$if Value == bool:
+		$if TextValue == bool:
 			if (raw.compare_to_ignore_case("true") == 0 || raw == "1")
 			{
 				return true;
@@ -1221,22 +1221,22 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 			}
 			return REQUEST_ABSENT~;
 		$else
-			$if Value == float:
+			$if TextValue == float:
 				if (try parsed = raw.to_float())
 				{
 					return parsed;
 				}
 				return REQUEST_ABSENT~;
 			$else
-				$if Value::kind == TypeKind.FLOAT:
+				$if TextValue::kind == TypeKind.FLOAT:
 					if (try parsed = raw.to_double())
 					{
-						return (Value)parsed;
+						return (TextValue)parsed;
 					}
 					return REQUEST_ABSENT~;
 				$else
-					$if Value::kind == TypeKind.SIGNED_INT ||| Value::kind == TypeKind.UNSIGNED_INT:
-						return string::to_integer{Value}(raw);
+					$if TextValue::kind == TypeKind.SIGNED_INT ||| TextValue::kind == TypeKind.UNSIGNED_INT:
+						return string::to_integer{TextValue}(raw);
 					$else
 						$error "unsupported query type";
 					$endif
@@ -1246,24 +1246,24 @@ macro Value? convert_the_request_text(String raw) <Value> @private
 	$endif
 }
 
-macro Value? query(Request* request, String name) <Value>
+macro QueryValue? query(Request* request, String name) <QueryValue>
 {
 	if (try raw = get_the_query_value(request, name))
 	{
-		return convert_the_request_text{Value}(raw);
+		return convert_the_request_text{QueryValue}(raw);
 	}
 	return REQUEST_ABSENT~;
 }
 
-macro Value path(Request* request, String name) <Value>
+macro PathValue path(Request* request, String name) <PathValue>
 {
-	$if Value == String:
+	$if PathValue == String:
 		return find_the_route_value(request, name) ?? "";
 	$else
-		$if Value::kind == TypeKind.POINTER:
+		$if PathValue::kind == TypeKind.POINTER:
 			if (try raw = find_the_route_value(request, name))
 			{
-				var $Inner = Value::inner;
+				var $Inner = PathValue::inner;
 			if (try parsed = convert_the_request_text{$Inner}(raw))
 			{
 				$Inner* slot = @tclone(parsed);
@@ -1277,7 +1277,7 @@ macro Value path(Request* request, String name) <Value>
 	$endif
 }
 
-fn Value* state(Request* request)<Value>
+fn State* state(Request* request)<State>
 {
 	if (request == null)
 	{
@@ -1285,9 +1285,9 @@ fn Value* state(Request* request)<Value>
 	}
 	foreach (any entry : request.provided_states)
 	{
-		if (entry.type == Value::typeid)
+		if (entry.type == State::typeid)
 		{
-			return (Value*)entry.ptr;
+			return (State*)entry.ptr;
 		}
 	}
 	return null;

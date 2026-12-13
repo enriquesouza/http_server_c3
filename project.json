@@ -4,7 +4,7 @@
   "dependency-search-paths": [ "lib" ],
   "dependencies": [ "json_c3", "moka_c3" ],
   "authors": [ "Enrique Souza" ],
-  "version": "0.3.0",
+  "version": "0.3.1",
   "sources": [ "src/**" ],
   "test-sources": [ "test/**" ],
   "output": "build",

@@ -22,11 +22,11 @@ A hardened HTTP/1.1 server library for [C3](https://c3-lang.org) (`0.8.x`) with 
 
 ### 2. Option A — Add to your C3 project (prebuilt `.c3l` packages)
 
-Download [`http_server_c3.c3l`](https://github.com/enriquesouza/http_server_c3/releases/download/v0.3.0/http_server_c3.c3l), [`json_c3.c3l`](https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l), and [`moka_c3.c3l`](https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l) into your project's `lib/` folder:
+Download [`http_server_c3.c3l`](https://github.com/enriquesouza/http_server_c3/releases/download/v0.3.1/http_server_c3.c3l), [`json_c3.c3l`](https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l), and [`moka_c3.c3l`](https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l) into your project's `lib/` folder:
 
 ```bash
 mkdir -p lib
-curl -fSL https://github.com/enriquesouza/http_server_c3/releases/download/v0.3.0/http_server_c3.c3l -o lib/http_server_c3.c3l
+curl -fSL https://github.com/enriquesouza/http_server_c3/releases/download/v0.3.1/http_server_c3.c3l -o lib/http_server_c3.c3l
 curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
 curl -fSL https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l -o lib/moka_c3.c3l
 ```
@@ -167,7 +167,6 @@ fn void create_item(Request* request, HttpResponse* response)
 		.title = input.title,
 		.price = input.price,
 	};
-	http::write_the_status_line_to_the_response(response, 201);
 	http::write_json_to_the_response(response, 201, json_c3::to_json{CreatedItemResponse}(&created));
 }
 

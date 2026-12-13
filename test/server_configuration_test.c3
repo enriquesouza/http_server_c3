@@ -8,6 +8,7 @@ import std::net;
 import std::net::tcp;
 import std::os::env;
 import std::time;
+import moka;
 
 struct ConfigProbeContext
 {
@@ -23,6 +24,19 @@ struct ConfigSecondaryState
 struct ConfigUnprovidedState
 {
 	int unused;
+}
+
+alias ConfigOpaqueCallback = fn int(int);
+
+struct ConfigOpaqueService
+{
+	void* handle;
+	ConfigOpaqueCallback callback;
+}
+
+fn int config_opaque_double(int value)
+{
+	return value * 2;
 }
 
 struct ConfigProbeItem
@@ -503,5 +517,39 @@ fn void routerTypedStateProvisionSupportsMultipleTypesReplacementAndNullSafety()
 		defer list_policy.free();
 		assert(list_policy.allows_the_origin("https://app.example"), "CorsPolicy accepts direct List{String}");
 		assert(!list_policy.allows_the_origin("https://other.example"), "CorsPolicy rejects unlisted origin");
+	};
+}
+
+fn void routerStateSupportsNonJsonSerializableServices() @test
+{
+	@pool()
+	{
+		Router* router = create_the_router();
+		defer dispose_the_router(router);
+
+		CacheEngine* cache = moka::create_the_cache_engine(8, 60);
+		defer moka::dispose_the_cache_engine(cache);
+
+		int raw_marker = 42;
+		ConfigOpaqueService service = {
+			.handle = &raw_marker,
+			.callback = &config_opaque_double,
+		};
+
+		router.provide(cache);
+		router.provide(&service);
+		assert(register_on_the_router(router, "GET", "/v1/opaque", &config_item_handler, null), "opaque route registers");
+
+		Request req = { .method = "GET", .http_version = HttpVersion.HTTP_1_1 };
+		assert(parse_the_request_target(&req, "/v1/opaque"), "target parses");
+		RouteMatch match;
+		assert(find_the_route_for_the_request(router, &req, &match) != null, "route matches");
+
+		CacheEngine* got_cache = state{CacheEngine}(&req);
+		ConfigOpaqueService* got_service = state{ConfigOpaqueService}(&req);
+		assert(got_cache == cache, "state retrieves non-JSON moka CacheEngine pointer");
+		assert(got_service == &service, "state retrieves struct with void* and function pointer");
+		assert(got_service.handle == &raw_marker, "opaque void* field remains intact");
+		assert(got_service.callback(21) == 42, "opaque function pointer field remains callable");
 	};
 }

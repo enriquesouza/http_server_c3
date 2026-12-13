@@ -408,14 +408,14 @@ macro void @write_the_ok_json(HttpResponse* response, #value)
 	write_the_plain_json_to_the_response(response, HTTP_STATUS_OK, json_c3::to_json{$Typefrom($Typeof(#value))}(&#value));
 }
 
-fn String to_json(Value* value)<Value>
+fn String to_json(JsonOut* value)<JsonOut>
 {
-	return json_c3::to_json{Value}(value);
+	return json_c3::to_json{JsonOut}(value);
 }
 
-fn Value? from_json(String json_text)<Value>
+fn JsonIn? from_json(String json_text)<JsonIn>
 {
-	return json_c3::from_json{Value}(json_text);
+	return json_c3::from_json{JsonIn}(json_text);
 }
 
 fn String? without_json_keys(String json_text, String[] removed_key_texts)
