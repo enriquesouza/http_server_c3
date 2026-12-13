@@ -142,11 +142,38 @@ fn StaticFiles*? create_the_static_files(String url_prefix, String root)
 - `write_the_unauthorized_error_to_the_response` (`401`) writes an empty body.
 - `write_the_internal_error_to_the_response` (`500`) logs the detail string to stderr and emits `"An error occurred."` in the JSON body.
 
+## Dependencies & Setup
+
+Requires `c3c 0.8.x`, `json_c3.c3l` ([json_c3](https://github.com/enriquesouza/json_c3)), `moka_c3.c3l` ([moka_c3](https://github.com/enriquesouza/moka_c3)), and system `brotli` (linked via `moka_c3`):
+
+- **macOS (Homebrew)**: `brew install brotli`
+- **Ubuntu / Debian**: `sudo apt install libbrotli-dev`
+- **Fedora / RHEL**: `sudo dnf install brotli-devel`
+
+```bash
+mkdir -p lib
+
+git clone https://github.com/enriquesouza/json_c3 ../json_c3
+(cd ../json_c3 && c3c build)
+cp ../json_c3/build/json_c3.c3l lib/
+
+git clone https://github.com/enriquesouza/moka_c3 ../moka_c3
+(cd ../moka_c3 && c3c build)
+cp ../moka_c3/build/moka_c3.c3l lib/
+```
+
+Note: on non-Apple-Silicon hosts, also check `linker-search-paths` in `moka_c3/project.json` when building your final executable against `brotlienc` / `brotlidec` (or provide system `-L` paths in your application's `project.json`).
+
+## Supported Platforms
+
+Supports **macOS** (`env::DARWIN`) and **Linux** (`env::LINUX`) using POSIX sockets, `poll`, and `writev`. Windows is not currently supported.
+
 ## Building, Testing, and Verification
 
 ```bash
 c3c build
 c3c test
+c3c benchmark bench
 ```
 
 Formal verification proofs and generated conformance vectors live in [`proofs/`](./proofs/README.md):
@@ -154,6 +181,25 @@ Formal verification proofs and generated conformance vectors live in [`proofs/`]
 ```bash
 cd proofs && lake build && lake exe gen_vectors
 ```
+
+## Benchmarks
+
+Measured on Apple M3 Max (16 cores, macOS arm64), `c3c 0.8.6` (LLVM 23.1.2), `-O3` (`c3c benchmark bench --benchmark-csv-report`):
+
+| Benchmark | Iterations | Avg Latency | StdDev | Throughput |
+| --- | ---: | ---: | ---: | ---: |
+| `router_match_20_routes` | 100,000 | 32 ns | 19 ns | ~31.3M ops/s |
+| `parse_http11_request_head` | 50,000 | 1.23 us | 532 ns | ~811k ops/s |
+| `parse_http11_chunked_1kb` | 20,000 | 873 ns | 607 ns | ~1.15M ops/s |
+| `rate_limiter_allow_check` | 50,000 | 46 ns | 50 ns | ~21.7M ops/s |
+| `response_write_ok_json` | 50,000 | 1.36 us | 761 ns | ~735k ops/s |
+| `loopback_http11_keepalive_100req` | 20 (x 100 req) | 8.35 ms / 100 req (~83.5 us/req) | 468.79 us | ~11,975 req/s |
+
+*(Single-connection sequential HTTP/1.1 keep-alive loopback returning JSON `200 OK` over TCP.)*
+
+## License
+
+MIT — see [LICENSE](./LICENSE).
 
 ## Upgrading to 0.2.0
 

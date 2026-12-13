@@ -10,7 +10,12 @@
   "output": "build",
   "targets": {
     "http_server_c3": { "type": "source-lib" },
-    "http_server_c3_static": { "type": "static-lib" }
+    "http_server_c3_static": { "type": "static-lib" },
+    "bench": {
+      "type": "benchmark",
+      "sources": [ "bench/**" ],
+      "opt": "O3"
+    }
   },
   "cpu": "generic",
   "opt": "O0"
