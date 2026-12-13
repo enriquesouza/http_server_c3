@@ -1,12 +1,71 @@
 # http_server_c3
 
-An HTTP/1.1 server library in C3 (`0.8.6`) with formal verification in Lean 4 (`proofs/HttpServerSpec`).
+A hardened HTTP/1.1 server library for [C3](https://c3-lang.org) (`0.8.x`) with per-request arena allocation, strict framing validation, parameterized routing, static file serving, CORS policy enforcement, sliding-window IP rate limiting, login throttling, Brotli content negotiation, and Lean 4 formal proofs ([`proofs/`](./proofs/README.md)).
 
-Provides strict request-head and chunked framing parsing, per-request arena allocation, parameterized routing, static file serving, CORS policy enforcement, sliding-window IP rate limiting, login-attempt throttling, content-encoding negotiation, and response-header injection protection.
+- **Per-request arena**: Worker threads lend a single request-scoped arena (`request.arena`) cleared automatically when the request completes.
+- **Strict HTTP/1.1 framing**: Rejects malformed request targets, header injection, ambiguous `Content-Length`/`Transfer-Encoding`, and oversized bodies before reading payload bytes.
+- **Zero app lock-in (`0.2.0`)**: Pass any `void* handler_context`, configure body limits, static URL prefixes, and CORS policies via `ServerConfiguration`, and handle JSON via `json_c3`.
+- **Supported platforms**: **macOS** (`env::DARWIN`) and **Linux** (`env::LINUX`) using POSIX sockets, `poll`, and `writev` (Windows is not supported).
+
+---
+
+## Download & Install
+
+### 1. System Dependency (`brotli`)
+
+`http_server_c3` uses `moka_c3` for pre-compressed cached bodies and ephemeral Brotli compression:
+
+- **macOS (Homebrew)**: `brew install brotli`
+- **Ubuntu / Debian**: `sudo apt install libbrotli-dev`
+- **Fedora / RHEL**: `sudo dnf install brotli-devel`
+
+### 2. Option A — Add to your C3 project (prebuilt `.c3l` packages)
+
+Download [`http_server_c3.c3l`](https://github.com/enriquesouza/http_server_c3/releases/download/v0.2.0/http_server_c3.c3l), [`json_c3.c3l`](https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l), and [`moka_c3.c3l`](https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l) into your project's `lib/` folder:
+
+```bash
+mkdir -p lib
+curl -fSL https://github.com/enriquesouza/http_server_c3/releases/download/v0.2.0/http_server_c3.c3l -o lib/http_server_c3.c3l
+curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
+curl -fSL https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l -o lib/moka_c3.c3l
+```
+
+Register the libraries and Brotli linkage in your `project.json`:
+
+```json
+{
+  "dependency-search-paths": [ "lib" ],
+  "dependencies": [ "http_server_c3", "json_c3", "moka_c3" ],
+  "linked-libraries": [ "brotlienc", "brotlidec" ],
+  "linker-search-paths": [ "/opt/homebrew/opt/brotli/lib" ],
+  "link-args": [ "-Wl,-rpath,/opt/homebrew/opt/brotli/lib" ]
+}
+```
+
+> On macOS Intel use `/usr/local/opt/brotli/lib`. On Linux, Brotli is normally in standard system library directories so `linker-search-paths` and `link-args` can be omitted.
+
+### 2. Option B — Build from source
+
+```bash
+git clone https://github.com/enriquesouza/http_server_c3
+cd http_server_c3
+mkdir -p lib
+
+curl -fSL https://github.com/enriquesouza/json_c3/releases/download/v0.1.0/json_c3.c3l -o lib/json_c3.c3l
+curl -fSL https://github.com/enriquesouza/moka_c3/releases/download/v0.1.0/moka_c3.c3l -o lib/moka_c3.c3l
+
+c3c build
+c3c test
+c3c benchmark bench
+```
+
+---
 
 ## Quick Start
 
 ```c3
+module example;
+
 import foundation::http;
 
 struct AppContext
@@ -66,6 +125,116 @@ fn void main()
 	}
 	wait_for_the_termination_signal();
 	stop_the_server(server);
+}
+```
+
+---
+
+## Implementation Examples
+
+### 1. JSON request binding, query parameters, and error responses
+
+`@read_the_json_body` automatically parses the body using `json_c3::from_json` and writes `400 Bad Request` + returns early if parsing fails; `query{T}` reads typed query parameters cleanly:
+
+```c3
+struct CreateItemRequest
+{
+	String title;
+	double price;
+}
+
+struct CreatedItemResponse
+{
+	long id;
+	String title;
+	double price;
+}
+
+fn void create_item(Request* request, HttpResponse* response, void* context)
+{
+	(void)context;
+	CreateItemRequest input;
+	@read_the_json_body(request, response, input);
+
+	if (input.title.len == 0 || input.price <= 0.0)
+	{
+		write_the_invalid_error_to_the_response(response, "title and positive price are required.");
+		return;
+	}
+
+	CreatedItemResponse created = {
+		.id = 101,
+		.title = input.title,
+		.price = input.price,
+	};
+	write_the_status_line_to_the_response(response, 201);
+	write_json_to_the_response(response, 201, json_c3::to_json{CreatedItemResponse}(&created));
+}
+
+fn void list_items(Request* request, HttpResponse* response, void* context)
+{
+	(void)context;
+	long limit = query{long}(request, "limit") ?? 20;
+	if (limit < 1 || limit > 100)
+	{
+		limit = 20;
+	}
+	_ = limit;
+	write_the_no_content_response(response);
+}
+```
+
+### 2. Per-route rate limiting & dynamic body size limits
+
+Attach a `RateLimiter*` to sensitive routes (such as login or write endpoints) and optionally override body caps per route via `body_limit_fn`:
+
+```c3
+fn sz select_body_limit(Request* request)
+{
+	if (request.target_path.starts_with("/v1/uploads"))
+	{
+		return 8 * 1024 * 1024;
+	}
+	return 128 * 1024;
+}
+
+fn void configure_protected_routes(Router* router, ServerConfiguration* config)
+{
+	// Allow 30 requests per minute per caller IP (respecting trusted proxies if true)
+	RateLimiter* auth_limiter = create_the_rate_limiter(30, false);
+	register_on_the_router(router, "POST", "/v1/login", &handle_login, auth_limiter);
+
+	config.default_body_byte_limit = 128 * 1024;
+	config.maximum_body_byte_limit = 8 * 1024 * 1024;
+	config.body_limit_fn = &select_body_limit;
+}
+```
+
+### 3. Serving `moka_c3` cached & pre-compressed responses
+
+`http_server_c3` integrates natively with `moka::CachedBody*` — selecting the pre-compressed `.brotli` bytes automatically when the client sends `Accept-Encoding: br` and invoking your release callback when the socket send finishes:
+
+```c3
+import moka;
+
+fn String render_catalog_json(void* ctx)
+{
+	(void)ctx;
+	return "{\"catalog\":\"v1\",\"items\":[1,2,3]}";
+}
+
+fn void get_cached_catalog(Request* request, HttpResponse* response, void* context)
+{
+	(void)request;
+	CacheEngine* cache = (CacheEngine*)context;
+	CachedBody* body = moka::get_or_fill_the_cache(cache, "catalog:v1", &render_catalog_json, null);
+	if (body == null)
+	{
+		write_the_internal_error_to_the_response(response, "cache fill failed");
+		return;
+	}
+	respond_with_the_rendered_body(response, body.raw, body);
+	response.release_the_cached_body = &moka::release_the_cache_body;
 }
 ```
 
@@ -142,41 +311,9 @@ fn StaticFiles*? create_the_static_files(String url_prefix, String root)
 - `write_the_unauthorized_error_to_the_response` (`401`) writes an empty body.
 - `write_the_internal_error_to_the_response` (`500`) logs the detail string to stderr and emits `"An error occurred."` in the JSON body.
 
-## Dependencies & Setup
+## Formal Verification
 
-Requires `c3c 0.8.x`, `json_c3.c3l` ([json_c3](https://github.com/enriquesouza/json_c3)), `moka_c3.c3l` ([moka_c3](https://github.com/enriquesouza/moka_c3)), and system `brotli` (linked via `moka_c3`):
-
-- **macOS (Homebrew)**: `brew install brotli`
-- **Ubuntu / Debian**: `sudo apt install libbrotli-dev`
-- **Fedora / RHEL**: `sudo dnf install brotli-devel`
-
-```bash
-mkdir -p lib
-
-git clone https://github.com/enriquesouza/json_c3 ../json_c3
-(cd ../json_c3 && c3c build)
-cp ../json_c3/build/json_c3.c3l lib/
-
-git clone https://github.com/enriquesouza/moka_c3 ../moka_c3
-(cd ../moka_c3 && c3c build)
-cp ../moka_c3/build/moka_c3.c3l lib/
-```
-
-Note: on non-Apple-Silicon hosts, also check `linker-search-paths` in `moka_c3/project.json` when building your final executable against `brotlienc` / `brotlidec` (or provide system `-L` paths in your application's `project.json`).
-
-## Supported Platforms
-
-Supports **macOS** (`env::DARWIN`) and **Linux** (`env::LINUX`) using POSIX sockets, `poll`, and `writev`. Windows is not currently supported.
-
-## Building, Testing, and Verification
-
-```bash
-c3c build
-c3c test
-c3c benchmark bench
-```
-
-Formal verification proofs and generated conformance vectors live in [`proofs/`](./proofs/README.md):
+643 public (848 total) Lean 4 theorems and **7,896 conformance vectors** covering HTTP tokens, target parsing, route matching, static path traversal safety, Content-Encoding negotiation, CIDR/proxy resolution, sliding rate windows, and request/response head framing live in [`proofs/`](./proofs/README.md):
 
 ```bash
 cd proofs && lake build && lake exe gen_vectors
