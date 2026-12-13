@@ -115,7 +115,6 @@ struct ServerConfiguration
     bool is_development;
     int worker_count;
     bool access_log_enabled;
-    void* handler_context;
     StaticFiles* static_files;
     sz default_body_byte_limit;
     sz maximum_body_byte_limit;
@@ -382,7 +381,11 @@ fn void route_the_request(Server* server, Request* request, HttpResponse* respon
         }
         else
         {
-            handler_function(request, response, server.configuration.handler_context);
+            if (server.router != null)
+            {
+                request.provided_states = server.router.provided_states.array_view();
+            }
+            handler_function(request, response);
             write_the_negotiated_body_to_the_response(request, response);
         }
     }

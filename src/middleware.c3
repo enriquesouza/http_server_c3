@@ -2,6 +2,7 @@ module foundation::http;
 
 
 import std::atomic;
+import std::collections::list;
 import std::core::ascii;
 import std::core::bitorder;
 import std::core::dstring;
@@ -22,10 +23,31 @@ const String MIDDLEWARE_ACCESS_CONTROL_MAX_AGE_TEXT = "86400";
 
 struct CorsPolicy
 {
-    String[] allowed_origins;
+    List{String} allowed_origins;
     String allow_headers;
     String expose_headers;
     bool allow_credentials;
+}
+
+fn void CorsPolicy.allow_origin(&self, String origin)
+{
+    if (origin.len == 0)
+    {
+        return;
+    }
+    if (!self.allowed_origins.is_initialized())
+    {
+        self.allowed_origins.init(mem);
+    }
+    self.allowed_origins.push(origin);
+}
+
+fn void CorsPolicy.free(&self)
+{
+    if (self.allowed_origins.is_initialized())
+    {
+        self.allowed_origins.free();
+    }
 }
 
 fn String CorsPolicy.get_the_allow_headers(&self)
@@ -48,7 +70,11 @@ fn String CorsPolicy.get_the_expose_headers(&self)
 
 fn bool CorsPolicy.allows_the_origin(&self, String origin)
 {
-    return origin.len > 0 && check_if_the_origin_is_allowed(origin, self.allowed_origins);
+    if (origin.len == 0 || !self.allowed_origins.is_initialized())
+    {
+        return false;
+    }
+    return check_if_the_origin_is_allowed(origin, self.allowed_origins.array_view());
 }
 
 

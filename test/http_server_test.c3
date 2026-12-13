@@ -2,11 +2,10 @@ module foundation::http;
 
 import std::core::mem;
 
-fn void probe_handler(Request* request, HttpResponse* response, void* context)
+fn void probe_handler(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
 fn void registersAndMatchesTheRoute() @test

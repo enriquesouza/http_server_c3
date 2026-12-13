@@ -142,7 +142,7 @@ fn void theCorsPolicyDefaultsAreNeutralAndClosed() @test
 	@pool()
 	{
 		CorsPolicy policy = {};
-		assert(policy.allowed_origins.len == 0, "default policy has no allowed origins");
+		assert(policy.allowed_origins.len() == 0, "default policy has no allowed origins");
 		assert(!policy.allow_credentials, "default policy keeps credentials off");
 		assert(policy.get_the_allow_headers() == "content-type,authorization,accept", "default allow headers");
 		assert(policy.get_the_expose_headers() == "retry-after,x-request-id", "default expose headers");
@@ -171,8 +171,9 @@ fn void theNormalAnswerWithAllowedOriginUsesDefaultsAndOptionalCredentials() @te
 		HeaderPair[1] request_header_pairs;
 		Request request;
 		fill_the_middleware_request(&request, request_header_pairs[..], "GET", "https://example.com", false);
-		String[1] allowed_origin_texts = { "https://example.com" };
-		CorsPolicy default_policy = { .allowed_origins = allowed_origin_texts[..] };
+		CorsPolicy default_policy = {};
+		default_policy.allow_origin("https://example.com");
+		defer default_policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &default_policy, seam);
 		assert(the_recorded_cors_stamp_count == 3, "three stamps on allowed normal answer with default credentials off");
 		assert(cors_stamp(0) == "access-control-expose-headers=retry-after,x-request-id", "the expose list uses defaults");
@@ -183,10 +184,11 @@ fn void theNormalAnswerWithAllowedOriginUsesDefaultsAndOptionalCredentials() @te
 
 		reset_the_middleware_recording();
 		CorsPolicy credentials_policy = {
-			.allowed_origins = allowed_origin_texts[..],
 			.expose_headers = "retry-after,x-request-id,x-total-count",
 			.allow_credentials = true,
 		};
+		credentials_policy.allow_origin("https://example.com");
+		defer credentials_policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &credentials_policy, seam);
 		assert(the_recorded_cors_stamp_count == 4, "four stamps on the allowed normal answer with credentials enabled");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials on, byte for byte");
@@ -207,8 +209,9 @@ fn void theNormalAnswerWithoutAnAllowedOriginStillStampsConfiguredExposeAndCrede
 		HeaderPair[1] request_header_pairs;
 		Request request;
 		fill_the_middleware_request(&request, request_header_pairs[..], "GET", "https://evil.example", false);
-		String[1] allowed_origin_texts = { "https://example.com" };
-		CorsPolicy policy = { .allowed_origins = allowed_origin_texts[..], .allow_credentials = true };
+		CorsPolicy policy = { .allow_credentials = true };
+		policy.allow_origin("https://example.com");
+		defer policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &policy, seam);
 		assert(the_recorded_cors_stamp_count == 2, "two stamps on the disallowed normal answer");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials ride regardless");
@@ -235,8 +238,9 @@ fn void theAllowedPreflightAnswersTheEmpty200WithConfiguredStamps() @test
 		HeaderPair[2] request_header_pairs;
 		Request request;
 		fill_the_middleware_request(&request, request_header_pairs[..], "OPTIONS", "https://example.com", true);
-		String[1] allowed_origin_texts = { "https://example.com" };
-		CorsPolicy default_policy = { .allowed_origins = allowed_origin_texts[..] };
+		CorsPolicy default_policy = {};
+		default_policy.allow_origin("https://example.com");
+		defer default_policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &default_policy, seam);
 		assert(the_recorded_cors_stamp_count == 5, "five preflight stamps when allow_credentials is false");
 		assert(cors_stamp(0) == "access-control-allow-methods=GET,POST,PUT,PATCH,DELETE,OPTIONS,QUERY", "the exact method list, QUERY included, no spaces");
@@ -249,10 +253,11 @@ fn void theAllowedPreflightAnswersTheEmpty200WithConfiguredStamps() @test
 
 		reset_the_middleware_recording();
 		CorsPolicy custom_policy = {
-			.allowed_origins = allowed_origin_texts[..],
 			.allow_headers = "content-type,x-api-key",
 			.allow_credentials = true,
 		};
+		custom_policy.allow_origin("https://example.com");
+		defer custom_policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &custom_policy, seam);
 		assert(the_recorded_cors_stamp_count == 6, "the six preflight stamps when credentials are enabled");
 		assert(cors_stamp(0) == "access-control-allow-credentials=true", "credentials first");
@@ -277,8 +282,9 @@ fn void theAllowedPreflightKeepsAnAlreadyWrittenStatus() @test
 		HeaderPair[2] request_header_pairs;
 		Request request;
 		fill_the_middleware_request(&request, request_header_pairs[..], "OPTIONS", "https://example.com", true);
-		String[1] allowed_origin_texts = { "https://example.com" };
-		CorsPolicy policy = { .allowed_origins = allowed_origin_texts[..], .allow_credentials = true };
+		CorsPolicy policy = { .allow_credentials = true };
+		policy.allow_origin("https://example.com");
+		defer policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &policy, seam);
 		assert(the_recorded_status_write_for_the_test == 0, "the metered preflight keeps its status");
 		assert(the_recorded_cors_stamp_count == 6, "the six stamps still ride");
@@ -296,8 +302,9 @@ fn void theRefusedPreflightIsTheBare403WithVaryOrigin() @test
 		HeaderPair[2] request_header_pairs;
 		Request request;
 		fill_the_middleware_request(&request, request_header_pairs[..], "OPTIONS", "https://evil.example", true);
-		String[1] allowed_origin_texts = { "https://example.com" };
-		CorsPolicy policy = { .allowed_origins = allowed_origin_texts[..] };
+		CorsPolicy policy = {};
+		policy.allow_origin("https://example.com");
+		defer policy.free();
 		write_the_cors_headers_to_the_response(&request, &scratch_response, &policy, seam);
 		assert(the_clear_body_count_for_the_test == 1, "the refusal's empty body");
 		assert(the_recorded_status_write_for_the_test == 403, "the bare 403");

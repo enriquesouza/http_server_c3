@@ -69,144 +69,124 @@ fn RateLimiter* lean_target_and_route_get_rate_limiter(int rate_limiter_id)
 	}
 }
 
-fn void lean_target_and_route_handler_0(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_0(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_1(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_1(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_2(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_2(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_3(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_3(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_4(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_4(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_5(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_5(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_6(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_6(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_7(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_7(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_8(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_8(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_9(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_9(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_10(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_10(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_11(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_11(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_12(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_12(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_13(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_13(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_14(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_14(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_15(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_15(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_16(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_16(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_17(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_17(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_18(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_18(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void lean_target_and_route_handler_19(Request* request, HttpResponse* response, void* context)
+fn void lean_target_and_route_handler_19(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
 fn RouteHandler lean_target_and_route_get_handler(int handler_id)

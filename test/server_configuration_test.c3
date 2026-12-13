@@ -1,5 +1,6 @@
 module foundation::http;
 
+import std::collections::list;
 import std::core::dstring;
 import std::core::mem;
 import std::io::file;
@@ -12,6 +13,16 @@ struct ConfigProbeContext
 {
 	int call_count;
 	long last_item_id;
+}
+
+struct ConfigSecondaryState
+{
+	String tag;
+}
+
+struct ConfigUnprovidedState
+{
+	int unused;
 }
 
 struct ConfigProbeItem
@@ -33,9 +44,9 @@ fn sz select_the_route_body_limit(Request* request)
 	return 8;
 }
 
-fn void config_item_handler(Request* request, HttpResponse* response, void* context)
+fn void config_item_handler(Request* request, HttpResponse* response)
 {
-	ConfigProbeContext* probe = (ConfigProbeContext*)context;
+	ConfigProbeContext* probe = state{ConfigProbeContext}(request);
 	long item_id = 0;
 	long* id_ptr = path{long*}(request, "number");
 	if (id_ptr != null)
@@ -47,7 +58,13 @@ fn void config_item_handler(Request* request, HttpResponse* response, void* cont
 		probe.call_count = probe.call_count + 1;
 		probe.last_item_id = item_id;
 	}
-	ConfigProbeItem item = { .id = item_id, .label = "widget" };
+	ConfigSecondaryState* extra = state{ConfigSecondaryState}(request);
+	String label = "widget";
+	if (extra != null)
+	{
+		label = extra.tag;
+	}
+	ConfigProbeItem item = { .id = item_id, .label = label };
 	@write_the_ok_json(response, item);
 }
 
@@ -189,10 +206,9 @@ fn void staticUrlPrefixRoutingContextCorsAndNeutralErrorsWorkTogether() @test
 		assert(register_on_the_router(router, "GET", "/v1/limited", &config_item_handler, rate_limiter), "limited route registers");
 
 		ConfigProbeContext context = {};
+		router.provide(&context);
 		Server no_static_server = {
-			.configuration = {
-				.handler_context = &context,
-			},
+			.configuration = {},
 			.router = router,
 		};
 
@@ -215,17 +231,14 @@ fn void staticUrlPrefixRoutingContextCorsAndNeutralErrorsWorkTogether() @test
 		assert(sf != null, "custom static url_prefix constructs");
 		defer dispose_the_static_files(sf);
 
-		String[1] allowed_origins = { "https://example.com" };
 		Server server = {
 			.configuration = {
-				.handler_context = &context,
 				.static_files = sf,
-				.cors = {
-					.allowed_origins = allowed_origins[..],
-				},
 			},
 			.router = router,
 		};
+		server.configuration.cors.allow_origin("https://example.com");
+		defer server.configuration.cors.free();
 
 		HttpResponse* static_hit = dispatch_one_probe_request(&server, "GET", "/assets/v1/probe_static_route.png", "", false);
 		assert(static_hit.status == 200, "configured url_prefix serves static file");
@@ -250,7 +263,7 @@ fn void staticUrlPrefixRoutingContextCorsAndNeutralErrorsWorkTogether() @test
 
 		HttpResponse* item_ok = dispatch_one_probe_request(&server, "GET", "/v1/items/42", "https://example.com", false);
 		assert(item_ok.status == 200, "route handler answers 200");
-		assert(context.call_count == 1 && context.last_item_id == 42, "handler_context was forwarded to the route handler");
+		assert(context.call_count == 1 && context.last_item_id == 42, "provided state was forwarded to the route handler");
 		assert((String)read_the_body_bytes_of_the_response(item_ok) == "{\"id\":42,\"label\":\"widget\"}", "handler writes raw ok json");
 		assert(get_the_response_header_for_the_test(item_ok, "access-control-allow-origin") == "https://example.com", "allowed origin echoes");
 		assert(get_the_response_header_for_the_test(item_ok, "access-control-allow-credentials") == "", "default allow_credentials stays false");
@@ -386,18 +399,18 @@ fn void liveServerAppliesConfigurationOverTcp() @test
 		assert(register_on_the_router(router, "POST", "/v1/items/{number}", &config_item_handler, null), "post route registers");
 
 		ConfigProbeContext context = {};
-		String[1] allowed_origins = { "https://example.com" };
+		ConfigSecondaryState secondary = { .tag = "widget" };
+		router.provide(&context);
+		router.provide(&secondary);
 		ServerConfiguration config = {
 			.bind = "127.0.0.1:0",
 			.is_development = true,
 			.worker_count = 2,
-			.handler_context = &context,
 			.static_files = sf,
 			.default_body_byte_limit = 8,
-			.cors = {
-				.allowed_origins = allowed_origins[..],
-			},
 		};
+		config.cors.allow_origin("https://example.com");
+		defer config.cors.free();
 		Server* server = start_the_server(&config, router);
 		assert(server != null, "server starts");
 		defer stop_the_server(server);
@@ -413,7 +426,7 @@ fn void liveServerAppliesConfigurationOverTcp() @test
 		assert(ok_text.contains("access-control-allow-origin: https://example.com\r\n"), "allowed origin echoes over tcp");
 		assert(!ok_text.contains("access-control-allow-credentials"), "default credentials stay absent");
 		assert(ok_text.ends_with("\r\n\r\n{\"id\":7,\"label\":\"widget\"}"), "raw json body returns");
-		assert(context.call_count == 1 && context.last_item_id == 7, "handler_context received item 7 over tcp");
+		assert(context.call_count == 1 && context.last_item_id == 7, "provided state received item 7 over tcp");
 
 		String static_text = send_one_loopback_http_request(
 			port,
@@ -435,5 +448,60 @@ fn void liveServerAppliesConfigurationOverTcp() @test
 			"POST /v1/items/7 HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 9\r\nConnection: close\r\n\r\n123456789"
 		);
 		assert(too_large_text.starts_with("HTTP/1.1 413 Payload Too Large\r\n"), "configured body limit returns 413");
+	};
+}
+
+fn void routerTypedStateProvisionSupportsMultipleTypesReplacementAndNullSafety() @test
+{
+	@pool()
+	{
+		assert(state{ConfigProbeContext}(null) == null, "state on null request returns null");
+		ConfigProbeContext ignored = {};
+		provide_on_the_router(null, &ignored);
+
+		Router* router = create_the_router();
+		defer dispose_the_router(router);
+		ConfigProbeContext* absent_ptr = null;
+		router.provide(absent_ptr);
+
+		ConfigProbeContext primary = { .call_count = 10, .last_item_id = 1 };
+		ConfigProbeContext replacement = { .call_count = 20, .last_item_id = 2 };
+		ConfigSecondaryState secondary = { .tag = "multi" };
+		ConfigSecondaryState* secondary_heap = mem::new(ConfigSecondaryState, { .tag = "heap-tag" });
+		defer mem::free(secondary_heap);
+
+		router.provide(&primary);
+		router.provide(&secondary);
+		router.provide(&replacement);
+		router.provide(secondary_heap);
+
+		assert(router.provided_states.len() == 2, "providing same type replaces existing slot cleanly");
+		assert(register_on_the_router(router, "GET", "/v1/state/{number}", &config_item_handler, null), "route registers");
+
+		Request req = { .method = "GET", .http_version = HttpVersion.HTTP_1_1 };
+		assert(parse_the_request_target(&req, "/v1/state/99"), "target parses");
+		RouteMatch match;
+		assert(find_the_route_for_the_request(router, &req, &match) != null, "route matches");
+
+		ConfigProbeContext* got_primary = state{ConfigProbeContext}(&req);
+		ConfigSecondaryState* got_secondary = state{ConfigSecondaryState}(&req);
+		ConfigUnprovidedState* got_missing = state{ConfigUnprovidedState}(&req);
+		assert(got_primary == &replacement, "latest provided primary state wins");
+		assert(got_secondary == secondary_heap && got_secondary.tag == "heap-tag", "pointer variable provided directly yields matching T*");
+		assert(got_missing == null, "unprovided type returns null");
+
+		HttpResponse* resp = create_the_response();
+		defer dispose_the_response(resp);
+		config_item_handler(&req, resp);
+		assert(replacement.call_count == 21 && replacement.last_item_id == 99, "handler mutated replaced state");
+		assert((String)read_the_body_bytes_of_the_response(resp) == "{\"id\":99,\"label\":\"heap-tag\"}", "handler read secondary state");
+
+		List{String} explicit_origins;
+		explicit_origins.init(mem);
+		explicit_origins.push("https://app.example");
+		CorsPolicy list_policy = { .allowed_origins = explicit_origins };
+		defer list_policy.free();
+		assert(list_policy.allows_the_origin("https://app.example"), "CorsPolicy accepts direct List{String}");
+		assert(!list_policy.allows_the_origin("https://other.example"), "CorsPolicy rejects unlisted origin");
 	};
 }

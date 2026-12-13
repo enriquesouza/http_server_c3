@@ -97,6 +97,7 @@ struct Request
 	bool trusts_the_forwarded_name;
 	QueryCollection query;
 	Allocator arena;
+	any[] provided_states;
 }
 
 enum RequestRefusalKind : int
@@ -1274,6 +1275,22 @@ macro Value path(Request* request, String name) <Value>
 			$error "path supports String or pointer types";
 		$endif
 	$endif
+}
+
+fn Value* state(Request* request)<Value>
+{
+	if (request == null)
+	{
+		return null;
+	}
+	foreach (any entry : request.provided_states)
+	{
+		if (entry.type == Value::typeid)
+		{
+			return (Value*)entry.ptr;
+		}
+	}
+	return null;
 }
 
 excuse { REQUEST_ABSENT, }

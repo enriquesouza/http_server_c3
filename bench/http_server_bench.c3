@@ -29,21 +29,18 @@ Request bench_route_request @local;
 Request bench_rate_request @local;
 HeaderPair[1] bench_rate_headers @local;
 CorsPolicy bench_cors_policy @local;
-String[1] bench_allowed_origins @local;
 BenchHttpItemResponse bench_response_dto @local;
 String sample_get_head_bytes @local;
 String sample_chunked_post_bytes @local;
 
-fn void bench_noop_handler(Request* request, HttpResponse* response, void* context)
+fn void bench_noop_handler(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
-fn void bench_item_json_handler(Request* request, HttpResponse* response, void* context)
+fn void bench_item_json_handler(Request* request, HttpResponse* response)
 {
-	(void)context;
 	long* id_ptr = path{long*}(request, "number");
 	long item_id = 0;
 	if (id_ptr != null)
@@ -219,8 +216,8 @@ fn void setup_http_server_benchmarks() @init
 		.header_pairs = bench_rate_headers[..],
 	};
 
-	bench_allowed_origins[0] = "https://example.com";
-	bench_cors_policy = { .allowed_origins = bench_allowed_origins[..] };
+	bench_cors_policy = {};
+	bench_cors_policy.allow_origin("https://example.com");
 	bench_response_dto = { .id = 42, .title = "Starter Item", .active = true, .score = 99.5 };
 
 	sample_get_head_bytes = "GET /v1/items/42?expand=details&currency=USD HTTP/1.1\r\n"

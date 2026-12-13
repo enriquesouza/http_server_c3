@@ -2,11 +2,10 @@ module foundation::http;
 
 import std::core::mem;
 
-fn void the_router_probe_handler(Request* request, HttpResponse* response, void* context)
+fn void the_router_probe_handler(Request* request, HttpResponse* response)
 {
 	(void)request;
 	(void)response;
-	(void)context;
 }
 
 fn Request* match_the_probe_target(Router* router, String target, RouteMatch* out_match)

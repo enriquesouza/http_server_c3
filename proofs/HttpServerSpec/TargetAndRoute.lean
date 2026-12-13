@@ -2176,8 +2176,8 @@ private def renderRouteVector (v : RouteVector) : String :=
 private def renderHandlers (n : Nat) : String :=
   let fns := (List.range n).map fun i =>
     "fn void lean_target_and_route_handler_" ++ toString i ++
-    "(Request* request, HttpResponse* response, void* context)\n" ++
-    "{\n\t(void)request;\n\t(void)response;\n\t(void)context;\n}\n"
+    "(Request* request, HttpResponse* response)\n" ++
+    "{\n\t(void)request;\n\t(void)response;\n}\n"
   let cases := (List.range n).map fun i =>
     "\t\tcase " ++ toString i ++ ":\n\t\t\treturn &lean_target_and_route_handler_" ++ toString i ++ ";"
   String.intercalate "\n" fns ++ "\n" ++

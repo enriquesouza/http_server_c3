@@ -1,13 +1,14 @@
 module foundation::http;
 
 
+import std::collections::list;
 import std::core::array;
 import std::core::mem;
 
 const int ROUTER_MAXIMUM_ROUTE_COUNT     = 192;
 const int ROUTER_MAXIMUM_ALLOWED_METHODS = 8;
 
-alias RouteHandler = fn void(Request* request, HttpResponse* response, void* context);
+alias RouteHandler = fn void(Request* request, HttpResponse* response);
 
 enum RouteMatchKind : int
 {
@@ -43,12 +44,14 @@ struct Router
 {
 	int route_count;
 	RouteRow[ROUTER_MAXIMUM_ROUTE_COUNT] route_rows;
+	List{any} provided_states;
 }
 
 fn Router* create_the_router()
 {
 	Router* router = mem::new(Router);
 	router.route_count = 0;
+	router.provided_states.init(mem);
 	return router;
 }
 
@@ -63,7 +66,41 @@ fn void dispose_the_router(Router* router)
 		route_row.method.free(mem);
 		route_row.pattern.free(mem);
 	}
+	if (router.provided_states.is_initialized())
+	{
+		router.provided_states.free();
+	}
 	mem::free(router);
+}
+
+fn void Router.provide(&self, any dependency)
+{
+	if (dependency.ptr == null)
+	{
+		return;
+	}
+	if (!self.provided_states.is_initialized())
+	{
+		self.provided_states.init(mem);
+	}
+	foreach (&entry : self.provided_states.array_view())
+	{
+		if (entry.type == dependency.type)
+		{
+			*entry = dependency;
+			return;
+		}
+	}
+	self.provided_states.push(dependency);
+}
+
+fn void provide_on_the_router(Router* router, any dependency)
+{
+	if (router == null)
+	{
+		return;
+	}
+	router.provide(dependency);
 }
 
 fn bool read_the_number_segment(String segment, long* out_number) @private
@@ -287,6 +324,7 @@ fn RouteHandler find_the_route_for_the_request(Router* router, Request* request,
 	out_match.handler_function = chosen_route_row.handler_function;
 	out_match.rate_limiter = chosen_route_row.rate_limiter;
 	fill_the_route_values(request, chosen_route_row);
+	request.provided_states = router.provided_states.array_view();
 	return out_match.handler_function;
 }
 
