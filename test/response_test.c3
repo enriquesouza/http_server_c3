@@ -57,6 +57,24 @@ fn void writesTheNeutralErrorResponses() @test
 	};
 }
 
+fn String render_the_configured_error_for_the_test(String message)
+{
+    return message;
+}
+
+fn void theConfiguredErrorRendererIsUsed() @test
+{
+    @pool()
+    {
+        HttpResponse* response = create_the_response();
+        response.error_renderer = &render_the_configured_error_for_the_test;
+        write_the_invalid_error_to_the_response(response, "configured message");
+        assert(response.status == 400, "the configured renderer keeps the status");
+        assert(((String)read_the_body_bytes_of_the_response(response)) == "configured message", "the configured renderer replaces the neutral body");
+        dispose_the_response(response);
+    };
+}
+
 fn void writesPlainAndRawJsonBodies() @test
 {
 	@pool()

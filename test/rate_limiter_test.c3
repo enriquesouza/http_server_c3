@@ -118,6 +118,23 @@ fn void theEdgeHeaderCountsOnlyFromAListedPeer() @test
 	read_the_trusted_proxy_list_from_the_environment(false);
 }
 
+fn void theLegacyTrustedProxyListIsHonored() @test
+{
+    env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
+    env::set_var("ALUGUE_TRUSTED_PROXIES", "203.0.113.7");
+    read_the_trusted_proxy_list_from_the_environment(true);
+    assert(check_if_the_peer_may_name_the_caller("203.0.113.7"), "the legacy proxy list is honored");
+
+    env::set_var("HTTP_SERVER_TRUSTED_PROXIES", "198.51.100.1");
+    read_the_trusted_proxy_list_from_the_environment(true);
+    assert(!check_if_the_peer_may_name_the_caller("203.0.113.7"), "the new variable takes precedence");
+    assert(check_if_the_peer_may_name_the_caller("198.51.100.1"), "the new proxy list is honored");
+
+    env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");
+    env::clear_var("ALUGUE_TRUSTED_PROXIES");
+    read_the_trusted_proxy_list_from_the_environment(false);
+}
+
 fn void anEmptyAllowListKeepsTheTrustProxyPosture() @test
 {
 	env::clear_var("HTTP_SERVER_TRUSTED_PROXIES");

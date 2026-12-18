@@ -120,6 +120,7 @@ struct ServerConfiguration
     sz maximum_body_byte_limit;
     BodyLimitFn body_limit_fn;
     CorsPolicy cors;
+    ErrorRendererFn error_renderer;
 }
 
 struct BodyByteLimits
@@ -396,6 +397,7 @@ fn bool serve_one_request(Server* server, TcpSocket* socket, Request* request, S
 {
     Clock started_at = clock::now();
     HttpResponse* response = create_the_response();
+    response.error_renderer = server.configuration.error_renderer;
     String request_identity = create_the_request_id(tmem);
     write_the_header_to_the_response(response, HTTP_REQUEST_NUMBER_HEADER, request_identity);
     route_the_request(server, request, response, peer_address);

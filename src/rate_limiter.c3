@@ -36,6 +36,7 @@ const sz LOGIN_THROTTLE_MAXIMUM_EMAIL_BYTE_COUNT = 320;
 const String RATE_LIMIT_FROZEN_REFUSAL_MESSAGE_TEXT = "Too many requests. Please wait a moment and try again.";
 
 const String RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME = "HTTP_SERVER_TRUSTED_PROXIES";
+const String LEGACY_RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME = "ALUGUE_TRUSTED_PROXIES";
 const int RATE_LIMIT_MAXIMUM_TRUSTED_PROXY_COUNT = 64;
 
 const String RATE_LIMIT_TRUSTED_PROXY_WARNING_TEXT = "a rate limiter trusts forwarded addresses but HTTP_SERVER_TRUSTED_PROXIES is empty, so the cf-connecting-ip and x-forwarded-for headers are honored from any private or loopback peer and never from a public peer. Set HTTP_SERVER_TRUSTED_PROXIES to the reverse proxy addresses (comma-separated IPs or CIDR blocks) to honor the forwarded headers only from those proxies";
@@ -725,28 +726,40 @@ fn String? render_the_address_key(Allocator allocator, AddressKey* address_key) 
 }
 
 
-fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
+fn void read_the_trusted_proxy_list_text(String proxy_list)
 {
-    the_trusted_proxy_entrys.clear();
-    the_trusted_proxy_list_was_read = true;
     @pool()
     {
-        if (try proxy_list = env::tget_var(RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME))
+        Splitter entries = proxy_list.tokenize(",");
+        while (try entry = entries.next())
         {
-            Splitter entries = proxy_list.tokenize(",");
-            while (try entry = entries.next())
+            String trimmed_entry = entry.trim();
+            if (trimmed_entry.len > 0)
             {
-                String trimmed_entry = entry.trim();
-                if (trimmed_entry.len > 0)
+                if (!read_one_trusted_proxy_entry(trimmed_entry))
                 {
-                    if (!read_one_trusted_proxy_entry(trimmed_entry))
-                    {
-                        io::eprintn(RATE_LIMIT_TRUSTED_PROXY_ENTRY_WARNING_TEXT);
-                    }
+                    io::eprintn(RATE_LIMIT_TRUSTED_PROXY_ENTRY_WARNING_TEXT);
                 }
             }
         }
     };
+}
+
+fn void read_the_trusted_proxy_list_from_the_environment(bool trust_proxy)
+{
+    the_trusted_proxy_entrys.clear();
+    the_trusted_proxy_list_was_read = true;
+    if (try proxy_list = env::tget_var(RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME))
+    {
+        read_the_trusted_proxy_list_text(proxy_list);
+    }
+    else
+    {
+        if (try legacy_proxy_list = env::tget_var(LEGACY_RATE_LIMIT_TRUSTED_PROXY_LIST_ENVIRONMENT_NAME))
+        {
+            read_the_trusted_proxy_list_text(legacy_proxy_list);
+        }
+    }
     if (the_trusted_proxy_entrys.is_empty() && trust_proxy)
     {
         io::eprintn(RATE_LIMIT_TRUSTED_PROXY_WARNING_TEXT);
